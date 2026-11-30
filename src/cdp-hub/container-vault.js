@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isPublicSuffixDomain, isStorableCookie, normalizeCookieDomain, resolveCookieDomain } from './public-suffix.js';
 
 export const CONTAINER_COLORS = [
   'blue',
@@ -207,8 +208,7 @@ export function parseSetCookieHeader(setCookieStr, requestUrl) {
   if (!name) return null;
 
   const reqHost = parsedUrl.hostname.toLowerCase();
-  let domain = reqHost;
-  let hostOnly = true;
+  let domainAttr = null;
   let cookiePath = computeDefaultCookiePath(parsedUrl.pathname);
   let secure = false;
   let httpOnly = false;
@@ -222,15 +222,9 @@ export function parseSetCookieHeader(setCookieStr, requestUrl) {
     const attrName = (eqIdx === -1 ? part : part.slice(0, eqIdx)).trim().toLowerCase();
     const attrVal = eqIdx === -1 ? '' : part.slice(eqIdx + 1).trim();
 
-    if (attrName === 'domain' && attrVal) {
-      const cleanDom = attrVal.toLowerCase().replace(/^\.+/, '');
-      if (domainMatches(reqHost, cleanDom, false)) {
-        domain = cleanDom;
-        hostOnly = false;
-      } else {
-        // Reject Set-Cookie for mismatched domain per RFC 6265
-        return null;
-      }
+    if (attrName === 'domain') {
+      // RFC 6265 section 5.2.3: an empty value is ignored; the last Domain attribute wins.
+      if (attrVal) domainAttr = attrVal;
     } else if (attrName === 'path' && attrVal) {
       cookiePath = attrVal.startsWith('/') ? attrVal : computeDefaultCookiePath(parsedUrl.pathname);
     } else if (attrName === 'secure') {
@@ -256,13 +250,17 @@ export function parseSetCookieHeader(setCookieStr, requestUrl) {
     }
   }
 
+  const resolved = resolveCookieDomain(reqHost, domainAttr);
+  if (!resolved) return null;
+  const { domain, hostOnly } = resolved;
+
   // __Secure- and __Host- cookie prefix rules (RFC 6265bis)
   const isHttps = parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'wss:';
   if (name.startsWith('__Secure-') && (!secure || !isHttps)) {
     return null;
   }
   if (name.startsWith('__Host-')) {
-    if (!secure || !isHttps || !hostOnly || cookiePath !== '/') {
+    if (!secure || !isHttps || domainAttr !== null || !hostOnly || cookiePath !== '/') {
       return null;
     }
   }
@@ -509,7 +507,7 @@ export class ContainerVault {
     const now = Date.now();
     if (Array.isArray(cookies)) {
       for (const c of cookies) {
-        if (!c?.name || !c?.domain) continue;
+        if (!isStorableCookie(c)) continue;
         if (c.expires !== null && c.expires !== undefined && c.expires <= now) continue;
         const idx = entry.cookies.findIndex(
           existing =>
@@ -604,10 +602,17 @@ export class ContainerVault {
     let domain = '';
     let hostOnly = true;
     if (param.domain) {
-      domain = String(param.domain).toLowerCase().replace(/^\.+/, '');
-      hostOnly = false;
-      if (reqHost && !domainMatches(reqHost, domain, false)) {
-        return false;
+      const requested = normalizeCookieDomain(param.domain);
+      if (reqHost) {
+        const resolved = resolveCookieDomain(reqHost, requested);
+        if (!resolved) return false;
+        domain = resolved.domain;
+        // CDP semantics: an explicit domain is a domain cookie unless it was a public suffix.
+        hostOnly = resolved.hostOnly;
+      } else {
+        if (isPublicSuffixDomain(requested)) return false;
+        domain = requested;
+        hostOnly = false;
       }
     } else if (reqHost) {
       domain = reqHost;
@@ -1434,7 +1439,7 @@ export class ContainerVault {
         const name = normalizeContainerName(item.name);
         const color = CONTAINER_COLORS.includes(item.color) ? item.color : this._nextColor();
         const cookies = Array.isArray(item.cookies)
-          ? item.cookies.filter(c => c && c.name && c.expires !== null && c.expires > now)
+          ? item.cookies.filter(c => isStorableCookie(c) && c.expires !== null && c.expires > now)
           : [];
         this.containers.set(name, {
           name,

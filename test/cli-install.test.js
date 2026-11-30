@@ -115,3 +115,42 @@ test('help command prints clone usage with node bin/chrometether.js', () => {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('install zcode keeps the user AGENTS.md text, backs it up once, and is idempotent', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrometether-cli-zcode-'));
+  try {
+    const agentsPath = path.join(tmp, '.zcode', 'AGENTS.md');
+    fs.mkdirSync(path.dirname(agentsPath), { recursive: true });
+    fs.writeFileSync(agentsPath, '# My rules\nAlways answer in Vietnamese.\n');
+
+    const first = runCli(['install', 'zcode'], tmp);
+    assert.equal(first.status, 0, first.stderr);
+    const after = fs.readFileSync(agentsPath, 'utf8');
+    assert.ok(after.startsWith('# My rules\nAlways answer in Vietnamese.\n'));
+    assert.match(after, /<!-- chrometether:begin/);
+    assert.match(after, /<!-- chrometether:end -->/);
+    const backups = fs.readdirSync(path.dirname(agentsPath)).filter(f => /^AGENTS\.md\..+\.bak$/.test(f));
+    assert.equal(backups.length, 1);
+
+    const second = runCli(['install', 'zcode'], tmp);
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(fs.readFileSync(agentsPath, 'utf8'), after, 'reinstall is idempotent');
+    const skillsRoot = path.join(tmp, '.zcode', 'skills');
+    assert.ok(!fs.readdirSync(skillsRoot).some(name => /\.bak$|\d{4}-\d{2}-\d{2}T/.test(name)));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('install exits non-zero when an agent fails to install', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrometether-cli-fail-'));
+  try {
+    // A directory where the zcode config file should be makes the merge fail.
+    fs.mkdirSync(path.join(tmp, '.zcode', 'cli', 'config.json'), { recursive: true });
+    const res = runCli(['install', 'zcode'], tmp);
+    assert.notEqual(res.status, 0);
+    assert.doesNotMatch(res.stdout, /configuration complete!/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

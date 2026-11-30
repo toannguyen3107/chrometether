@@ -20,6 +20,35 @@ const convertBtn = document.getElementById('btn-convert');
 const listEl = document.getElementById('containers-list');
 const countEl = document.getElementById('containers-count');
 const activeTabsSummaryEl = document.getElementById('active-tabs-summary');
+const pairingPanelEl = document.getElementById('pairing-panel');
+const pairingTitleEl = document.getElementById('pairing-title');
+const pairingTokenInput = document.getElementById('pairing-token');
+const pairBtn = document.getElementById('btn-pair');
+
+const PAIRING_TITLES = {
+  unpaired: 'Pair with the local hub',
+  invalid_token: 'The hub rejected this token',
+  hub_unverified: 'The hub could not prove its identity'
+};
+
+function renderPairing(state) {
+  const pairingState = state?.pairingState || 'unpaired';
+  const show = Boolean(state?.hubReachable) && pairingState !== 'paired';
+  pairingPanelEl.hidden = !show;
+  if (show) {
+    pairingTitleEl.textContent = PAIRING_TITLES[pairingState] || PAIRING_TITLES.unpaired;
+  }
+}
+
+pairBtn.addEventListener('click', () => {
+  const token = pairingTokenInput.value.trim();
+  if (!token) return;
+  pairBtn.disabled = true;
+  chrome.runtime.sendMessage({ type: 'popup_set_pairing_token', token }, () => {
+    pairBtn.disabled = false;
+    pairingTokenInput.value = '';
+  });
+});
 
 const COLORS = ['blue', 'orange', 'green', 'purple', 'pink', 'cyan'];
 const COLOR_HEX = {
@@ -93,7 +122,8 @@ async function refreshActiveTabInfo() {
 function renderState(state) {
   const connected = Boolean(state?.connected);
   statusPillEl.classList.toggle('linked', connected);
-  statusTextEl.textContent = connected ? 'MCP :19222' : 'LOCAL VAULT';
+  statusTextEl.textContent = connected ? `MCP :${state?.hubPort || 19222}` : 'LOCAL VAULT';
+  renderPairing(state);
 
   const containers = Array.isArray(state?.containers) ? state.containers : [];
   countEl.textContent = String(containers.length);
@@ -339,10 +369,31 @@ chrome.runtime.onMessage.addListener(msg => {
     renderState(msg.state);
   }
 });
+// Chrome keeps running the old service worker of an unpacked extension until the extension is
+// reloaded, while this popup is read from disk on every open. Reload once when the worker predates
+// this popup (an older worker cannot pair with the current hub). The timestamp guard prevents a
+// reload loop if the two versions ever drift apart.
+const EXPECTED_BG_VERSION = '2.3.0';
+const LAST_WORKER_RELOAD_KEY = 'chrometether:lastWorkerReload';
+
+function isOlderVersion(actual, expected) {
+  const a = String(actual || '0').split('.').map(Number);
+  const e = String(expected).split('.').map(Number);
+  for (let i = 0; i < Math.max(a.length, e.length); i++) {
+    const diff = (a[i] || 0) - (e[i] || 0);
+    if (diff !== 0) return diff < 0;
+  }
+  return false;
+}
+
 chrome.runtime.sendMessage({ type: 'popup_get_state' }, res => {
-  if (res && !res.bgVersion) {
-    chrome.runtime.reload();
-    return;
+  if (res && isOlderVersion(res.bgVersion, EXPECTED_BG_VERSION)) {
+    const lastReload = Number(localStorage.getItem(LAST_WORKER_RELOAD_KEY) || 0);
+    if (Date.now() - lastReload > 60000) {
+      localStorage.setItem(LAST_WORKER_RELOAD_KEY, String(Date.now()));
+      chrome.runtime.reload();
+      return;
+    }
   }
   renderState(res || {});
   if (Array.isArray(res?.containers) && res.containers.length > 0) {

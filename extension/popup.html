@@ -119,6 +119,49 @@
         box-shadow: 0 0 6px rgba(77, 170, 127, 0.6);
       }
 
+      .pairing-panel {
+        margin: 0 12px 10px;
+        padding: 10px 12px;
+        border: 1px solid var(--border-strong);
+        border-radius: 8px;
+        background: var(--bg-elevated);
+      }
+      .pairing-panel[hidden] {
+        display: none;
+      }
+      .pairing-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--accent-amber);
+        margin-bottom: 4px;
+      }
+      .pairing-hint {
+        font-size: 11px;
+        line-height: 1.4;
+        color: var(--text-secondary);
+        margin: 0 0 8px;
+      }
+      .pairing-hint code {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--text-primary);
+      }
+      .pairing-row {
+        display: flex;
+        gap: 6px;
+      }
+      .pairing-row input {
+        flex: 1;
+        min-width: 0;
+        padding: 6px 8px;
+        border: 1px solid var(--border-subtle);
+        border-radius: 6px;
+        background: var(--bg-well);
+        color: var(--text-primary);
+        font-family: var(--font-mono);
+        font-size: 11px;
+      }
+
       /* Active Tab Bar */
       .context-bar {
         display: flex;
@@ -494,6 +537,18 @@
         <span id="hub-status-text">LOCAL</span>
       </div>
     </header>
+
+    <!-- Hub pairing: shown when the local hub is reachable but not paired -->
+    <section id="pairing-panel" class="pairing-panel" hidden>
+      <div id="pairing-title" class="pairing-title">Pair with the local hub</div>
+      <p class="pairing-hint">
+        Run <code>node bin/chrometether.js hub token</code> in the ChromeTether folder and paste the token.
+      </p>
+      <div class="pairing-row">
+        <input id="pairing-token" type="password" spellcheck="false" autocomplete="off" placeholder="hub token" />
+        <button id="btn-pair" type="button" class="btn btn-compact">Pair</button>
+      </div>
+    </section>
 
     <!-- Active Tab Contextual Bar -->
     <div class="context-bar">

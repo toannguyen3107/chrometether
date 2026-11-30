@@ -2,9 +2,9 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { pathToFileURL } from 'node:url';
 import { CONTAINER_COLORS, ContainerVault } from '../cdp-hub/container-vault.js';
-import { ensureHubDaemon, hubHttpRequest } from '../cdp-hub/launcher.js';
+import { checkHubHealth, ensureHubDaemon, hubHttpRequest } from '../cdp-hub/launcher.js';
+import { isMainModule } from '../util/is-main.js';
 
 export const CONTAINER_TOOL_DEFINITIONS = [
   {
@@ -100,49 +100,93 @@ export const CONTAINER_TOOL_DEFINITIONS = [
   }
 ];
 
-export async function handleContainerToolCall(name, args = {}) {
-  switch (name) {
-    case 'list_containers': {
-      try {
-        await ensureHubDaemon({ waitTimeoutMs: 2000 });
-        const res = await hubHttpRequest('/containers', { method: 'GET' });
-        if (res.statusCode === 200 && res.data?.ok) {
-          return res.data;
-        }
-      } catch {
-        // Fallback to direct vault read
-      }
-      const vault = new ContainerVault();
-      return { ok: true, containers: vault.listContainers(), pendingReservations: [] };
+export const VAULT_FALLBACK_WARNING =
+  'ChromeTether hub is not reachable, so this change was applied to the local vault file directly; the hub loads it the next time it starts.';
+export const VAULT_READ_FALLBACK_WARNING =
+  'ChromeTether hub is not reachable, so this list was read from the local vault file.';
+
+class HubUnreachableError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'HubUnreachableError';
+  }
+}
+
+function resolveDeps(deps = {}) {
+  return {
+    ensureHubDaemon: deps.ensureHubDaemon || ensureHubDaemon,
+    hubHttpRequest: deps.hubHttpRequest || hubHttpRequest,
+    checkHubHealth: deps.checkHubHealth || checkHubHealth,
+    createVault: deps.createVault || (() => new ContainerVault())
+  };
+}
+
+async function requestHub(d, pathname, { waitTimeoutMs = 2000, ...requestOptions } = {}) {
+  try {
+    await d.ensureHubDaemon({ waitTimeoutMs });
+  } catch (err) {
+    throw new HubUnreachableError(err.message);
+  }
+  let res;
+  try {
+    res = await d.hubHttpRequest(pathname, requestOptions);
+  } catch (err) {
+    if (!(await d.checkHubHealth())) throw new HubUnreachableError(err.message);
+    throw err; // The hub is alive but this request failed (e.g. timeout): never fall back.
+  }
+  if (res?.statusCode === 200 && res.data?.ok) return res.data;
+  throw new Error(res?.data?.error || `ChromeTether hub returned HTTP ${res?.statusCode} for ${pathname}`);
+}
+
+async function hubOrVaultFile(d, hubCall, vaultCall, warning = VAULT_FALLBACK_WARNING) {
+  try {
+    return await hubCall();
+  } catch (err) {
+    if (!(err instanceof HubUnreachableError)) throw err;
+    // Last check right before touching the file: a running hub would overwrite it on its next save.
+    if (await d.checkHubHealth()) {
+      throw new Error(`ChromeTether hub became reachable during the request; retry. (${err.message})`);
     }
+    return { ...vaultCall(d.createVault()), source: 'vault-file', warning };
+  }
+}
+
+export async function handleContainerToolCall(name, args = {}, deps = {}) {
+  const d = resolveDeps(deps);
+  switch (name) {
+    case 'list_containers':
+      return hubOrVaultFile(
+        d,
+        () => requestHub(d, '/containers', { method: 'GET' }),
+        vault => ({ ok: true, containers: vault.listContainers(), pendingReservations: [] }),
+        VAULT_READ_FALLBACK_WARNING
+      );
 
     case 'create_container': {
       if (!args.name) throw new Error('Container name is required');
-      try {
-        await ensureHubDaemon({ waitTimeoutMs: 2000 });
-        const res = await hubHttpRequest('/containers', {
-          method: 'POST',
-          body: { name: args.name, color: args.color, reserveNextContext: true }
-        });
-        if (res.statusCode === 200 && res.data?.ok) {
-          return res.data;
+      const reserveNextContext = args.reserveNextContext !== false;
+      return hubOrVaultFile(
+        d,
+        () =>
+          requestHub(d, '/containers', {
+            method: 'POST',
+            body: { name: args.name, color: args.color, reserveNextContext }
+          }),
+        vault => {
+          const entry = vault.ensureContainer(args.name, { color: args.color });
+          const info = vault.listContainers().find(c => c.name === entry.name) || entry;
+          return { ok: true, container: info };
         }
-      } catch {
-        // Fallback to direct vault write
-      }
-      const vault = new ContainerVault();
-      const entry = vault.ensureContainer(args.name, { color: args.color });
-      const info = vault.listContainers().find(c => c.name === entry.name) || entry;
-      return { ok: true, container: info };
+      );
     }
 
     case 'open_container_page': {
       const containerName = args.container || args.name;
       if (!containerName) throw new Error('container is required');
       if (!args.url) throw new Error('url is required');
-
-      await ensureHubDaemon({ waitTimeoutMs: 3000 });
-      const res = await hubHttpRequest('/containers/open-tab', {
+      // Opening a tab needs a live hub and Chrome: there is no file fallback.
+      return requestHub(d, '/containers/open-tab', {
+        waitTimeoutMs: 3000,
         method: 'POST',
         timeoutMs: 15000,
         body: {
@@ -152,61 +196,43 @@ export async function handleContainerToolCall(name, args = {}) {
           background: Boolean(args.background)
         }
       });
-      if (res.statusCode === 200 && res.data?.ok) {
-        return res.data;
-      }
-      throw new Error(res.data?.error || 'Failed to open container tab via Hub');
     }
 
     case 'clear_container': {
       const containerName = args.name || args.container;
       if (!containerName) throw new Error('Container name is required');
       if (args.deleteContainer) {
-        return handleContainerToolCall('delete_container', {
-          name: containerName,
-          closeTabs: args.closeTabs !== false
-        });
+        return handleContainerToolCall(
+          'delete_container',
+          { name: containerName, closeTabs: args.closeTabs !== false },
+          deps
+        );
       }
-      try {
-        await ensureHubDaemon({ waitTimeoutMs: 2000 });
-        const res = await hubHttpRequest('/containers/clear', {
-          method: 'POST',
-          timeoutMs: 10000,
-          body: { name: containerName, deleteContainer: Boolean(args.deleteContainer) }
-        });
-        if (res.statusCode === 200 && res.data?.ok) {
-          return res.data;
-        }
-      } catch {
-        // Fallback to direct vault clear
-      }
-      const vault = new ContainerVault();
-      const cleared = vault.clearContainer(containerName);
-      return { ok: true, cleared };
+      return hubOrVaultFile(
+        d,
+        () =>
+          requestHub(d, '/containers/clear', {
+            method: 'POST',
+            timeoutMs: 10000,
+            body: { name: containerName, deleteContainer: false }
+          }),
+        vault => ({ ok: true, cleared: vault.clearContainer(containerName) })
+      );
     }
 
     case 'delete_container': {
       const containerName = args.name || args.container;
       if (!containerName) throw new Error('Container name is required');
-      try {
-        await ensureHubDaemon({ waitTimeoutMs: 2000 });
-        const res = await hubHttpRequest('/containers/delete', {
-          method: 'POST',
-          timeoutMs: 10000,
-          body: {
-            name: containerName,
-            closeTabs: args.closeTabs !== false
-          }
-        });
-        if (res.statusCode === 200 && res.data?.ok) {
-          return res.data;
-        }
-      } catch {
-        // Fallback to direct vault delete
-      }
-      const vault = new ContainerVault();
-      const deleted = vault.deleteContainer(containerName);
-      return { ok: true, deleted };
+      return hubOrVaultFile(
+        d,
+        () =>
+          requestHub(d, '/containers/delete', {
+            method: 'POST',
+            timeoutMs: 10000,
+            body: { name: containerName, closeTabs: args.closeTabs !== false }
+          }),
+        vault => ({ ok: true, deleted: vault.deleteContainer(containerName) })
+      );
     }
 
     default:
@@ -240,12 +266,14 @@ export function createContainersMcpServer() {
   return server;
 }
 
-const isMain =
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (isMain) {
+export async function startContainersMcpServer() {
   const server = createContainersMcpServer();
-  server.connect(new StdioServerTransport()).catch(error => {
+  await server.connect(new StdioServerTransport());
+  return server;
+}
+
+if (isMainModule(import.meta.url)) {
+  startContainersMcpServer().catch(error => {
     console.error('Failed to start tether-containers:', error);
     process.exitCode = 1;
   });

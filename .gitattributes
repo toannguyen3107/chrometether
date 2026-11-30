@@ -1,0 +1,2 @@
+# Vendored third-party bundles must stay byte-identical to their npm source
+extension/vendor/** -text

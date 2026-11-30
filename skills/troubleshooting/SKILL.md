@@ -61,3 +61,10 @@ If the issue is still unclear, run diagnostic commands to test the toolkit direc
 - Run `node bin/chrometether.js test` to verify `tether-reader`, `tether-map`, `tether-containers`, and `chrome-devtools-mcp`.
 - Run `node bin/chrometether.js hub status` to inspect Hub state.
 - Run `node bin/chrometether.js containers list` to inspect the persistent Container Vault (`~/.chrometether/containers.json`).
+
+## Extension loaded but not paired, or container tab refused
+
+- Right after updating ChromeTether: reload the extension (chrome://extensions -> reload, or open its popup once, which reloads an outdated extension) and restart running agent sessions. An older extension cannot complete the pairing handshake, and MCP servers started before the update may keep restarting the newer hub.
+- `node bin/chrometether.js hub status` shows `Extension Connected: no` although the extension is loaded: open the extension popup. If it shows **Pair with the local hub** or **The hub rejected this token**, run `node bin/chrometether.js hub token` and paste the value into the popup, or restart the hub from this repository so it rewrites `extension/hub-token.json`.
+- Errors containing `ChromeTether hub is not connected to Chrome` mean there is no extension and no Direct-CDP upstream: load the extension (or enable remote debugging) and retry. The hub no longer fakes tabs or results in this state.
+- Errors containing `requires the ChromeTether extension` mean a container tab was requested without the extension. Containers are never opened in Direct-CDP mode because the tab's requests would carry your default cookies.

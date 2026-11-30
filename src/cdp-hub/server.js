@@ -21,6 +21,17 @@ import {
   isAllowedOrigin,
   upgradeToWebSocket
 } from './ws.js';
+import { isMainModule } from '../util/is-main.js';
+import {
+  EXT_AUTH_PROTOCOL,
+  EXT_AUTH_TIMEOUT_MS,
+  computeAuthMac,
+  createNonce,
+  isValidNonce,
+  safeEqualHex,
+  writeExtensionPairingFile
+} from './ext-auth.js';
+import { getHubBuildId } from './version.js';
 
 /**
  * Determine whether a tab URL is attachable by Chrome extensions / DevTools without
@@ -34,7 +45,7 @@ export function isAttachableTabUrl(url) {
     lower.startsWith('chrome-extension://') ||
     lower.startsWith('devtools://') ||
     lower.startsWith('edge://') ||
-    lower.startsWith(' view-source:') ||
+    lower.startsWith('view-source:') ||
     lower.startsWith('https://chromewebstore.google.com') ||
     lower.startsWith('https://chrome.google.com/webstore')
   ) {
@@ -94,6 +105,27 @@ export function readDevToolsActivePort(customUserDataDir) {
   return null;
 }
 
+export const HUB_NOT_CONNECTED_MESSAGE =
+  'ChromeTether hub is not connected to Chrome. Load the ChromeTether extension (chrome://extensions -> Load unpacked -> extension/) or enable remote debugging at chrome://inspect/#remote-debugging, then retry.';
+
+export class HubNotConnectedError extends Error {
+  constructor(message = HUB_NOT_CONNECTED_MESSAGE) {
+    super(message);
+    this.name = 'HubNotConnectedError';
+    this.code = 'HUB_NOT_CONNECTED';
+  }
+}
+
+export class ContainerRequiresExtensionError extends Error {
+  constructor(containerName) {
+    super(
+      `Container "${containerName}" requires the ChromeTether extension: without it Chrome would send this tab's requests with your default cookies. Load the extension (chrome://extensions -> Load unpacked -> extension/), make sure its popup shows it paired with the hub, then retry.`
+    );
+    this.name = 'ContainerRequiresExtensionError';
+    this.code = 'CONTAINER_REQUIRES_EXTENSION';
+  }
+}
+
 export class CdpHubServer {
   constructor({
     port = DEFAULT_HUB_PORT,
@@ -103,7 +135,9 @@ export class CdpHubServer {
     vault = new ContainerVault(),
     keepAliveIntervalMs = 20000,
     upstreamWsUrl = process.env.CHROMETETHER_UPSTREAM_WS_URL || null,
-    autoConnectDirectCdp = false
+    autoConnectDirectCdp = false,
+    emulateStandby = false,
+    extAuthTimeoutMs = EXT_AUTH_TIMEOUT_MS
   } = {}) {
     this.port = port;
     this.host = host;
@@ -113,6 +147,9 @@ export class CdpHubServer {
     this.keepAliveIntervalMs = keepAliveIntervalMs;
     this.upstreamWsUrl = upstreamWsUrl;
     this.autoConnectDirectCdp = autoConnectDirectCdp;
+    // Offline conformance tests only: fake targets, contexts and lifecycle events when there is no
+    // upstream. Never enable in production: agents would receive fake success for real actions.
+    this.emulateStandby = Boolean(emulateStandby);
 
     this.httpServer = null;
     this.keepAliveTimer = null;
@@ -123,9 +160,8 @@ export class CdpHubServer {
 
     // Connected Chrome Extension (/ext)
     this.extSocket = null;
-    this.trustedExtensionOrigin = process.env.CHROMETETHER_EXTENSION_ID
-      ? `chrome-extension://${process.env.CHROMETETHER_EXTENSION_ID.trim().toLowerCase()}`
-      : null;
+    this.extAuthTimeoutMs = extAuthTimeoutMs;
+    this._pendingExtSockets = new Map(); // ws -> handshake timer
     this._extReqSeq = 0;
     this._extPending = new Map();
     this._extWaiters = [];
@@ -154,6 +190,18 @@ export class CdpHubServer {
       return 'direct-cdp';
     }
     return 'standby';
+  }
+
+  _isExtensionOpen() {
+    return Boolean(this.extSocket && this.extSocket.readyState === WS_STATE.OPEN);
+  }
+
+  _hasUpstreamFor(tab) {
+    if (!tab) return false;
+    if (tab.upstreamTargetId) {
+      return Boolean(this.directWs && this.directWs.readyState === WS_STATE.OPEN);
+    }
+    return this._isExtensionOpen();
   }
 
   async start() {
@@ -218,6 +266,16 @@ export class CdpHubServer {
     }
     this.mcpClients.clear();
 
+    for (const [pendingWs, timer] of this._pendingExtSockets) {
+      clearTimeout(timer);
+      try {
+        pendingWs.close(1001, 'Hub shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    this._pendingExtSockets.clear();
+
     if (this.extSocket) {
       try {
         this.extSocket.close(1000, 'Hub shutting down');
@@ -278,28 +336,6 @@ export class CdpHubServer {
     return Boolean(provided && provided === this.token);
   }
 
-  _isAuthorizedExtensionUpgrade(req, parsedUrl) {
-    if (!isAllowedOrigin(req.headers.origin)) {
-      return false;
-    }
-    if (!this.requireAuth) {
-      return true;
-    }
-    const provided = extractAuthToken(req, parsedUrl);
-    if (provided && provided === this.token) {
-      return true;
-    }
-    const origin = String(req.headers.origin || '').trim().toLowerCase();
-    if (/^chrome-extension:\/\/[a-z0-9]{16,64}$/.test(origin)) {
-      if (!this.trustedExtensionOrigin) {
-        // Pin first valid Chrome Extension ID for the lifetime of the Hub session
-        this.trustedExtensionOrigin = origin;
-      }
-      return origin === this.trustedExtensionOrigin;
-    }
-    return false;
-  }
-
   async _readJsonBody(req) {
     const MAX_BODY_BYTES = 1024 * 1024; // 1 MB cap
     const chunks = [];
@@ -333,14 +369,14 @@ export class CdpHubServer {
         JSON.stringify({
           ok: true,
           version: HUB_VERSION,
+          buildId: getHubBuildId(),
           mode: this.mode,
           port: this.port,
           extensionConnected: Boolean(this.extSocket && this.extSocket.readyState === WS_STATE.OPEN),
-          trustedExtensionOrigin: this.trustedExtensionOrigin,
           directCdpConnected: Boolean(this.directWs && this.directWs.readyState === WS_STATE.OPEN),
           mcpClientsCount: this.mcpClients.size,
           tabsCount: this.tabs.size,
-          containers: this.vault.listContainers()
+          containersCount: this.vault.containers.size
         })
       );
       return;
@@ -499,7 +535,7 @@ export class CdpHubServer {
       res.end(JSON.stringify({ ok: true, shuttingDown: true }));
       setImmediate(() => {
         this.stop().then(() => {
-          if (isMain) process.exit(0);
+          if (isMainModule(import.meta.url)) process.exit(0);
         });
       });
       return;
@@ -530,13 +566,10 @@ export class CdpHubServer {
     const parsedUrl = new URL(req.url || '/', `http://${this.host}:${this.port}`);
 
     if (parsedUrl.pathname === '/ext') {
-      if (!this._isAuthorizedExtensionUpgrade(req, parsedUrl)) {
-        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-        socket.destroy();
-        return;
-      }
+      // Web origins were rejected above. Identity is proven in-band by the HMAC handshake,
+      // because any local process can forge an Origin header.
       const ws = upgradeToWebSocket(req, socket, head);
-      if (ws) this._onExtensionConnected(ws);
+      if (ws) this._beginExtensionHandshake(ws);
       return;
     }
 
@@ -626,6 +659,90 @@ export class CdpHubServer {
   // ============================================================================
   // Phase 1: Chrome Extension (/ext) Upstream Handling
   // ============================================================================
+
+  _beginExtensionHandshake(ws) {
+    if (!this.requireAuth) {
+      this._onExtensionConnected(ws);
+      return;
+    }
+    const hubNonce = createNonce();
+    let extNonce = null;
+    let state = 'awaiting_hello'; // -> 'challenged' -> 'verified' -> 'done' | 'failed'
+
+    const cleanup = () => {
+      clearTimeout(this._pendingExtSockets.get(ws));
+      this._pendingExtSockets.delete(ws);
+      ws.off('message', onMessage);
+      ws.off('close', onClose);
+    };
+    const fail = reason => {
+      if (state === 'failed' || state === 'done') return;
+      state = 'failed';
+      cleanup();
+      try {
+        ws.send(JSON.stringify({ type: 'auth_failed', reason }));
+      } catch {
+        // ignore
+      }
+      try {
+        ws.close(1008, 'Authentication failed');
+      } catch {
+        // ignore
+      }
+    };
+    const onMessage = raw => {
+      let msg;
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      if (state === 'awaiting_hello' && msg.type === 'auth_hello') {
+        state = 'challenged';
+        ws.send(
+          JSON.stringify({ type: 'auth_challenge', protocol: EXT_AUTH_PROTOCOL, hubNonce, version: HUB_VERSION })
+        );
+        return;
+      }
+      if (state === 'challenged' && msg.type === 'auth_response') {
+        if (!isValidNonce(msg.extNonce)) {
+          fail('invalid_nonce');
+          return;
+        }
+        const expected = computeAuthMac(this.token, 'ext', hubNonce, msg.extNonce);
+        if (!safeEqualHex(String(msg.mac || ''), expected)) {
+          fail('invalid_token');
+          return;
+        }
+        extNonce = msg.extNonce;
+        state = 'verified';
+        ws.send(JSON.stringify({ type: 'auth_ok', mac: computeAuthMac(this.token, 'hub', hubNonce, extNonce) }));
+        return;
+      }
+      if (state === 'verified' && msg.type === 'auth_confirm') {
+        state = 'done';
+        cleanup();
+        this._onExtensionConnected(ws);
+      }
+      // Everything else before authentication completes is ignored.
+    };
+    const onClose = () => {
+      if (state !== 'done') {
+        state = 'failed';
+        cleanup();
+      }
+    };
+    ws.on('message', onMessage);
+    ws.on('close', onClose);
+    ws.on('error', () => {
+      // handled by close
+    });
+    this._pendingExtSockets.set(
+      ws,
+      setTimeout(() => fail('timeout'), this.extAuthTimeoutMs)
+    );
+  }
 
   _onExtensionConnected(ws) {
     if (this.extSocket && this.extSocket !== ws) {
@@ -1048,21 +1165,6 @@ export class CdpHubServer {
       sessionStorage: tab.sessionStorage || null
     });
     const initScriptChanged = force || tab._lastSentInitScript !== initScript;
-    if (this.directWs?.readyState === WS_STATE.OPEN && tab.upstreamTargetId && initScriptChanged) {
-      if (tab._initScriptId) {
-        await this._forwardTabCdpCommand(tab, 'Page.removeScriptToEvaluateOnNewDocument', {
-          identifier: tab._initScriptId
-        }).catch(() => {});
-        tab._initScriptId = null;
-      }
-      const res = await this._forwardTabCdpCommand(tab, 'Page.addScriptToEvaluateOnNewDocument', {
-        source: initScript
-      }).catch(() => null);
-      if (res?.identifier) {
-        tab._initScriptId = res.identifier;
-        tab._lastSentInitScript = initScript;
-      }
-    }
     if (!this.extSocket || this.extSocket.readyState !== WS_STATE.OPEN) return;
     const numericTabId = Number(tab.tabId);
     if (!Number.isInteger(numericTabId) || numericTabId <= 0) return;
@@ -1268,19 +1370,22 @@ export class CdpHubServer {
     const hint = extractUrlContainerHint(url);
     const effectiveContainerName = containerName || hint.containerName;
     const targetUrl = hint.cleanUrl || 'about:blank';
-    const container = effectiveContainerName
-      ? this.vault.ensureContainer(effectiveContainerName)
-      : null;
 
     if (
-      container &&
-      (!this.extSocket || this.extSocket.readyState !== WS_STATE.OPEN) &&
+      effectiveContainerName &&
+      !this._isExtensionOpen() &&
       !this.upstreamWsUrl &&
       this.autoConnectDirectCdp &&
       Date.now() - (this.startedAt || 0) < 5000
     ) {
       await this._waitForExtensionConnection(2500);
     }
+    if (effectiveContainerName && !this._isExtensionOpen() && !this.emulateStandby) {
+      throw new ContainerRequiresExtensionError(normalizeContainerName(effectiveContainerName));
+    }
+    const container = effectiveContainerName
+      ? this.vault.ensureContainer(effectiveContainerName)
+      : null;
 
     if (this.extSocket && this.extSocket.readyState === WS_STATE.OPEN) {
       const initScript = container ? this.vault.buildInitScript(container.name) : null;
@@ -1325,6 +1430,10 @@ export class CdpHubServer {
     // Phase 0 Direct-CDP or Standby mode
     await this.ensureDirectUpstream();
     if (this.directWs && this.directWs.readyState === WS_STATE.OPEN) {
+      if (container) {
+        // Defensive: Direct-CDP cannot isolate network cookies, even when emulation is enabled.
+        throw new ContainerRequiresExtensionError(container.name);
+      }
       // Always create target WITHOUT browserContextId so Chrome opens a Tab in the SAME window!
       const created = await this._sendDirectCommand('Target.createTarget', {
         url: 'about:blank',
@@ -1336,7 +1445,7 @@ export class CdpHubServer {
         upstreamTargetId: targetId,
         url: targetUrl,
         title: targetUrl,
-        containerName: container ? container.name : null
+        containerName: null
       });
 
       const attached = await this._sendDirectCommand('Target.attachToTarget', {
@@ -1345,9 +1454,6 @@ export class CdpHubServer {
       });
       tab.upstreamSessionId = attached.sessionId;
 
-      if (container) {
-        await this._configureContainerOnUpstreamSession(tab);
-      }
       if (targetUrl && targetUrl !== 'about:blank') {
         await this._sendDirectCommand('Page.navigate', { url: targetUrl }, tab.upstreamSessionId);
       }
@@ -1355,6 +1461,9 @@ export class CdpHubServer {
       return tab;
     }
 
+    if (!this.emulateStandby) {
+      throw new HubNotConnectedError();
+    }
     // Pure virtual/standby tab (used when running offline conformance tests)
     const tabId = ++this._syntheticTabSeq;
     const tab = this._ensureTabRecord({
@@ -1365,32 +1474,6 @@ export class CdpHubServer {
     });
     this._broadcastNewTabToMcpClients(tab);
     return tab;
-  }
-
-  async _configureContainerOnUpstreamSession(tab) {
-    if (!tab.containerName) return;
-    const initScript = this.vault.buildInitScript(tab.containerName);
-    await this._forwardTabCdpCommand(tab, 'Network.enable', {}).catch(() => {});
-    await this._forwardTabCdpCommand(tab, 'Network.setCacheDisabled', {
-      cacheDisabled: true
-    }).catch(() => {});
-    await this._forwardTabCdpCommand(tab, 'Network.setBypassServiceWorker', {
-      bypass: true
-    }).catch(() => {});
-    await this._forwardTabCdpCommand(tab, 'Runtime.addBinding', {
-      name: '__chrometether_vault_sync'
-    }).catch(() => {});
-    await this._forwardTabCdpCommand(tab, 'Page.enable', {}).catch(() => {});
-    if (tab._initScriptId) {
-      await this._forwardTabCdpCommand(tab, 'Page.removeScriptToEvaluateOnNewDocument', {
-        identifier: tab._initScriptId
-      }).catch(() => {});
-      tab._initScriptId = null;
-    }
-    const res = await this._forwardTabCdpCommand(tab, 'Page.addScriptToEvaluateOnNewDocument', {
-      source: initScript
-    }).catch(() => null);
-    if (res?.identifier) tab._initScriptId = res.identifier;
   }
 
   async _forwardTabCdpCommand(tab, method, params = {}) {
@@ -1431,6 +1514,9 @@ export class CdpHubServer {
       return this._sendDirectCommand(method, params, tab.upstreamSessionId);
     }
 
+    if (!this.emulateStandby) {
+      throw new HubNotConnectedError();
+    }
     // Emulated responses in standby / virtual mode
     if (method === 'Page.getFrameTree') {
       return {
@@ -1968,7 +2054,7 @@ export class CdpHubServer {
         // Ensure at least one default tab exists if none have been discovered yet
         if (this.tabs.size === 0) {
           await this.ensureDirectUpstream();
-          if (this.tabs.size === 0 && (!this.extSocket || this.extSocket.readyState !== WS_STATE.OPEN)) {
+          if (this.emulateStandby && this.tabs.size === 0 && !this._isExtensionOpen()) {
             this._ensureTabRecord({
               tabId: 1,
               url: 'about:blank',
@@ -2183,6 +2269,15 @@ export class CdpHubServer {
       }
       return;
     }
+    // Fail loudly when this tab has no live upstream (no Chrome link, or the extension went away).
+    const localOnly =
+      action === 'disable' ||
+      method === 'Page.close' ||
+      method === 'Target.setAutoAttach' ||
+      method === 'Runtime.runIfWaitingForDebugger';
+    if (!this.emulateStandby && !localOnly && !this._hasUpstreamFor(tab)) {
+      throw new HubNotConnectedError();
+    }
     if (action === 'enable' && tab.domainRefCounts[domain]) {
       const refSet = tab.domainRefCounts[domain];
       const wasEmpty = refSet.size === 0;
@@ -2216,7 +2311,7 @@ export class CdpHubServer {
         }
         this._sendMcpResponse(client, id, {}, sessionId);
 
-        if (!hasRealUpstream && tab.executionContexts.size === 0) {
+        if (this.emulateStandby && !hasRealUpstream && tab.executionContexts.size === 0) {
           const fallbackFrameId = tab.mainFrameId || `main-frame-${tab.key}`;
           tab.executionContexts.set(1, {
             id: 1,
@@ -2373,12 +2468,12 @@ export class CdpHubServer {
       const hint = extractUrlContainerHint(params.url);
       let targetUrl = hint.cleanUrl || params.url;
       if (hint.containerName && tab.containerName !== hint.containerName) {
+        if (tab.upstreamTargetId || (!this._isExtensionOpen() && !this.emulateStandby)) {
+          throw new ContainerRequiresExtensionError(normalizeContainerName(hint.containerName));
+        }
         const entry = this.vault.ensureContainer(hint.containerName);
         tab.containerName = entry.name;
         tab.browserContextId = entry.contextId;
-        if (tab.upstreamTargetId) {
-          await this._configureContainerOnUpstreamSession(tab);
-        }
         await this._syncTabDnrRules(tab);
         if (this.extSocket?.readyState === WS_STATE.OPEN && !tab.upstreamTargetId) {
           await this._sendExtensionRequest('assign_tab_container', {
@@ -2414,7 +2509,7 @@ export class CdpHubServer {
       );
 
       // Emit lifecycle events so Puppeteer's Page.navigate resolves promptly in standby/virtual mode
-      if (!tab.upstreamTargetId && (!this.extSocket || this.extSocket.readyState !== WS_STATE.OPEN)) {
+      if (this.emulateStandby && !this._hasUpstreamFor(tab)) {
         const frameId = tab.mainFrameId || `main-frame-${tab.key}`;
         const loaderId = `loader-${tab.key}`;
         this._sendMcpEvent(
@@ -2477,11 +2572,7 @@ export class CdpHubServer {
 }
 
 // Allow running `node src/cdp-hub/server.js` directly as a background daemon
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
-
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   let cliPort;
   let cliToken;
   for (const arg of process.argv.slice(2)) {
@@ -2496,8 +2587,13 @@ if (isMain) {
     ...(cliToken ? { token: cliToken } : {}),
     autoConnectDirectCdp: true
   });
-  hub.start().catch(err => {
-    process.stderr.write(`ChromeTether CDP Hub failed to start: ${err.message}\n`);
-    process.exit(1);
-  });
+  hub
+    .start()
+    .then(addr => {
+      writeExtensionPairingFile({ token: hub.token, port: addr.port });
+    })
+    .catch(err => {
+      process.stderr.write(`ChromeTether CDP Hub failed to start: ${err.message}\n`);
+      process.exit(1);
+    });
 }

@@ -4,12 +4,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  HUB_VERSION,
   getHubHttpUrl,
   getHubPort,
   getHubWsUrl,
   getOrCreateHubToken
 } from './token.js';
+import { computeHubBuildId } from './version.js';
+import { isMainModule } from '../util/is-main.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,46 +106,79 @@ export async function stopHubDaemon({ port = getHubPort(), token = getOrCreateHu
   }
 }
 
+function spawnHubDaemonProcess({ command, args, env }) {
+  const child = spawn(command, args, {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env
+  });
+  child.unref();
+}
+
 /**
- * Ensure the background Hub daemon is running and matches `HUB_VERSION`.
- * Never writes to stdout so MCP stdio streams remain uncorrupted (Fable M4).
+ * Command used to start the background hub. The token travels only through the environment:
+ * command lines are visible to other local users, environment blocks are not.
+ */
+export function buildHubDaemonCommand({
+  port = getHubPort(),
+  token = getOrCreateHubToken(),
+  serverScript = path.join(__dirname, 'server.js')
+} = {}) {
+  return {
+    command: process.execPath,
+    args: [serverScript, `--port=${port}`],
+    env: {
+      ...process.env,
+      CHROMETETHER_HUB_PORT: String(port),
+      CHROMETETHER_HUB_TOKEN: token
+    }
+  };
+}
+
+async function waitForHubDown({ port, timeoutMs = 2000 }) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await checkHubHealth({ port, timeoutMs: 300 }))) return true;
+    await new Promise(r => setTimeout(r, 100));
+  }
+  return false;
+}
+
+/**
+ * Ensure a hub built from this checkout (same `buildId`) is running on `port`.
+ * A hub with a different build id (older code, another checkout) is stopped and replaced.
+ * Never writes to stdout so MCP stdio streams stay clean.
  */
 export async function ensureHubDaemon({
   port = getHubPort(),
   token = getOrCreateHubToken(),
-  waitTimeoutMs = 4500
+  waitTimeoutMs = 4500,
+  spawnDaemon = spawnHubDaemonProcess
 } = {}) {
+  // The build a freshly spawned daemon would report: the code on disk now. Not the id this process
+  // loaded: an MCP server started before a code update would otherwise stop every newer hub it meets.
+  const expectedBuildId = computeHubBuildId();
   const existing = await checkHubHealth({ port, timeoutMs: 800 });
-  if (existing && existing.version === HUB_VERSION) {
+  if (existing && existing.buildId === expectedBuildId) {
     return existing;
   }
 
-  if (existing && existing.version && existing.version !== HUB_VERSION) {
+  if (existing) {
     await stopHubDaemon({ port, token });
-    await new Promise(r => setTimeout(r, 200));
+    if (!(await waitForHubDown({ port, timeoutMs: 2000 }))) {
+      throw new Error(
+        `A different ChromeTether hub build (version ${existing.version || 'unknown'}) is running on port ${port} and could not be stopped (token mismatch?). Stop it with "node bin/chrometether.js hub stop" or end the process, then retry.`
+      );
+    }
   }
 
-  const serverScript = path.join(__dirname, 'server.js');
-  const child = spawn(
-    process.execPath,
-    [serverScript, `--port=${port}`, `--token=${token}`],
-    {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-      env: {
-        ...process.env,
-        CHROMETETHER_HUB_PORT: String(port),
-        CHROMETETHER_HUB_TOKEN: token
-      }
-    }
-  );
-  child.unref();
+  await spawnDaemon(buildHubDaemonCommand({ port, token }));
 
   const deadline = Date.now() + waitTimeoutMs;
   while (Date.now() < deadline) {
     const health = await checkHubHealth({ port, timeoutMs: 500 });
-    if (health && health.ok) {
+    if (health && health.ok && health.buildId === expectedBuildId) {
       return health;
     }
     await new Promise(r => setTimeout(r, 100));
@@ -180,6 +214,7 @@ export function buildMcpHubArgs({
     filtered.push('--allow-unrestricted-paths');
   }
   const wsEndpoint = getHubWsUrl(port);
+  // Known limitation: only the npx fallback in runLauncher() puts these args on a real command line; the bundled path sets process.argv in-process.
   const wsHeaders = JSON.stringify({ Authorization: `Bearer ${token}` });
   return [`--ws-endpoint=${wsEndpoint}`, `--ws-headers=${wsHeaders}`, ...filtered];
 }
@@ -296,11 +331,7 @@ export async function runLauncher(userArgs = process.argv.slice(2)) {
   });
 }
 
-const isMain =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) === path.resolve(__filename);
-
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   runLauncher().catch(err => {
     process.stderr.write(`${err.message}\n`);
     process.exit(1);

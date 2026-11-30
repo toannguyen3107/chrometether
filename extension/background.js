@@ -3,10 +3,13 @@
 // 1. Works 100% STANDALONE in Chrome (no Hub required to create containers, open container tabs,
 //    isolate cookies via DNR tabIds, or virtualize localStorage/sessionStorage/document.cookie).
 // 2. Persists all containers, cookies, localStorage, and tab assignments in chrome.storage.local.
-// 3. Automatically two-way syncs with the Local CDP Hub (ws://127.0.0.1:19222/ext) whenever an AI Agent runs.
+// 3. Two-way syncs with the Local CDP Hub (ws://127.0.0.1:<port>/ext) after a mutual HMAC handshake.
 
-const HUB_HEALTH_URL = 'http://127.0.0.1:19222/health';
-const HUB_WS_URL = 'ws://127.0.0.1:19222/ext';
+import { HUB_AUTH_PROTOCOL, computeAuthMac, createNonce, parsePairing, verifyAuthMac } from './hub-auth.js';
+import { isStorableCookie } from './cookie-domain.js';
+import { parseSetCookieHeaderLocal } from './set-cookie.js';
+
+const DEFAULT_HUB_PORT = 19222;
 const KEEPALIVE_INTERVAL_MS = 20000;
 
 const COLOR_BADGES = {
@@ -25,7 +28,10 @@ let ws = null;
 let isConnecting = false;
 let reconnectTimer = null;
 let keepAliveTimer = null;
-let hubToken = null;
+let hubPairing = null; // { token, port } from hub-token.json or the popup
+let hubAuthenticated = false; // true only after the hub proved it knows the token
+let hubReachable = false;
+let pairingState = 'unpaired'; // 'unpaired' | 'invalid_token' | 'hub_unverified' | 'paired'
 
 // Persistent container vault in the extension:
 // containerName -> { name, color, badge, createdAt, cookies: [], localStorage: {}, sessionStorage: {} }
@@ -59,108 +65,6 @@ function normalizeName(raw) {
   return cleaned || 'acc-1';
 }
 
-function domainMatches(requestHost, cookieDomain, hostOnly = false) {
-  const host = String(requestHost || '').toLowerCase().replace(/^\.+/, '');
-  const dom = String(cookieDomain || '').toLowerCase().replace(/^\.+/, '');
-  if (!host || !dom) return false;
-  if (host === dom) return true;
-  if (hostOnly) return false;
-  return host.endsWith(`.${dom}`);
-}
-
-function computeDefaultCookiePath(pathname) {
-  if (typeof pathname !== 'string' || !pathname.startsWith('/') || pathname === '/') {
-    return '/';
-  }
-  const lastSlash = pathname.lastIndexOf('/');
-  return lastSlash <= 0 ? '/' : pathname.slice(0, lastSlash);
-}
-
-function parseSetCookieHeaderLocal(setCookieStr, requestUrl) {
-  if (typeof setCookieStr !== 'string' || !setCookieStr.trim()) return null;
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(requestUrl);
-  } catch {
-    return null;
-  }
-
-  const parts = setCookieStr.split(';').map(p => p.trim()).filter(Boolean);
-  if (!parts.length) return null;
-  const firstEq = parts[0].indexOf('=');
-  if (firstEq <= 0) return null;
-
-  const name = parts[0].slice(0, firstEq).trim();
-  const value = parts[0].slice(firstEq + 1).trim();
-  if (!name) return null;
-
-  const reqHost = parsedUrl.hostname.toLowerCase();
-  let domain = reqHost;
-  let hostOnly = true;
-  let path = computeDefaultCookiePath(parsedUrl.pathname);
-  let secure = false;
-  let httpOnly = false;
-  let sameSite = 'Lax';
-  let expires = null;
-  let hasMaxAge = false;
-
-  for (let i = 1; i < parts.length; i++) {
-    const part = parts[i];
-    const eqIdx = part.indexOf('=');
-    const attrName = (eqIdx === -1 ? part : part.slice(0, eqIdx)).trim().toLowerCase();
-    const attrVal = eqIdx === -1 ? '' : part.slice(eqIdx + 1).trim();
-
-    if (attrName === 'domain' && attrVal) {
-      const cleanDom = attrVal.toLowerCase().replace(/^\.+/, '');
-      if (domainMatches(reqHost, cleanDom, false)) {
-        domain = cleanDom;
-        hostOnly = false;
-      } else {
-        return null;
-      }
-    } else if (attrName === 'path' && attrVal) {
-      path = attrVal.startsWith('/') ? attrVal : computeDefaultCookiePath(parsedUrl.pathname);
-    } else if (attrName === 'secure') {
-      secure = true;
-    } else if (attrName === 'httponly') {
-      httpOnly = true;
-    } else if (attrName === 'samesite' && attrVal) {
-      const lower = attrVal.toLowerCase();
-      sameSite = lower === 'strict' ? 'Strict' : lower === 'none' ? 'None' : 'Lax';
-    } else if (attrName === 'max-age' && attrVal !== '') {
-      const sec = Number.parseInt(attrVal, 10);
-      if (!Number.isNaN(sec)) {
-        hasMaxAge = true;
-        expires = sec <= 0 ? 0 : Date.now() + sec * 1000;
-      }
-    } else if (attrName === 'expires' && attrVal && !hasMaxAge) {
-      const ts = Date.parse(attrVal);
-      if (!Number.isNaN(ts)) expires = ts;
-    }
-  }
-
-  const isHttps = parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'wss:';
-  if (name.startsWith('__Secure-') && (!secure || !isHttps)) {
-    return null;
-  }
-  if (name.startsWith('__Host-') && (!secure || !isHttps || !hostOnly || path !== '/')) {
-    return null;
-  }
-
-  return {
-    name,
-    value,
-    domain,
-    hostOnly,
-    path,
-    secure,
-    httpOnly,
-    sameSite,
-    expires,
-    createdAt: Date.now()
-  };
-}
-
 function ensureContainerInLocalVault(rawName, color = 'blue') {
   const name = normalizeName(rawName);
   deletedContainerNames.delete(name);
@@ -192,7 +96,7 @@ function mergeHubContainerData(rawName, { color, createdAt, cookies, localStorag
   const now = Date.now();
   if (Array.isArray(cookies)) {
     for (const c of cookies) {
-      if (!c?.name || !c?.domain) continue;
+      if (!isStorableCookie(c)) continue;
       if (c.expires !== null && c.expires !== undefined && c.expires <= now) continue;
       const idx = entry.cookies.findIndex(
         existing =>
@@ -866,7 +770,7 @@ async function restoreSessionState() {
           color: c.color || 'blue',
           badge: COLOR_BADGES[c.color] || '🔵',
           createdAt: c.createdAt || Date.now(),
-          cookies: Array.isArray(c.cookies) ? c.cookies : [],
+          cookies: Array.isArray(c.cookies) ? c.cookies.filter(isStorableCookie) : [],
           localStorage: c.localStorage && typeof c.localStorage === 'object' ? c.localStorage : {},
           sessionStorage: {}
         });
@@ -983,13 +887,49 @@ function getContainerSummaries() {
   });
 }
 
+function isHubLinked() {
+  return Boolean(hubAuthenticated && ws && ws.readyState === WebSocket.OPEN);
+}
+
+function getHubLinkState() {
+  return {
+    connected: isHubLinked(),
+    pairingState,
+    hubReachable,
+    hubPort: hubPairing?.port || DEFAULT_HUB_PORT
+  };
+}
+
+function setPairingState(next) {
+  if (pairingState === next) return;
+  pairingState = next;
+  broadcastPopupState();
+}
+
+async function loadHubPairing() {
+  try {
+    const stored = await chrome.storage.local.get(['hubPairingToken', 'hubPairingPort']);
+    const fromPopup = parsePairing({ token: stored?.hubPairingToken, port: stored?.hubPairingPort });
+    if (fromPopup) return fromPopup;
+  } catch {
+    // fall through to the packaged file
+  }
+  try {
+    const resp = await fetch(chrome.runtime.getURL('hub-token.json'), { cache: 'no-store' });
+    if (resp.ok) return parsePairing(await resp.json());
+  } catch {
+    // file not written yet (hub never started from this folder)
+  }
+  return null;
+}
+
 function broadcastPopupState() {
   try {
     chrome.runtime
       .sendMessage({
         type: 'popup_state_updated',
         state: {
-          connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+          ...getHubLinkState(),
           containers: getContainerSummaries(),
           activeContainerTabsCount: tabContainers.size
         }
@@ -1001,7 +941,7 @@ function broadcastPopupState() {
 }
 
 function sendToHub(payload) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (isHubLinked()) {
     try {
       ws.send(JSON.stringify(payload));
       return true;
@@ -1013,7 +953,7 @@ function sendToHub(payload) {
 }
 
 function syncLocalVaultToHub({ replace = false } = {}) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!isHubLinked()) return;
   const containers = Array.from(localVault.values()).map(c => ({
     name: c.name,
     color: c.color,
@@ -1281,6 +1221,28 @@ async function updateTabDnrSessionRules(tabId, newRules = []) {
   );
   dnrUpdateChain = next;
   return next;
+}
+
+// Fast path for a tab that has never had rules: apply them immediately instead of queueing behind
+// other tabs' updates on dnrUpdateChain, so a newly opened child tab is isolated before its first
+// request. Safe because each tab owns a disjoint rule-id range.
+async function applyFreshTabDnrRules(tabId, rules) {
+  const numericTabId = Number(tabId);
+  const minId = getTabDnrBaseRuleId(numericTabId);
+  if (!minId || !Array.isArray(rules) || rules.length === 0) return false;
+  const removeRuleIds = [];
+  for (let id = minId; id <= minId + 99; id++) removeRuleIds.push(id);
+  try {
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds, addRules: rules });
+    tabsWithDnrRules.add(numericTabId);
+    const info = tabContainers.get(numericTabId);
+    if (info) info.appliedDnrRulesJson = JSON.stringify(rules);
+    return true;
+  } catch (err) {
+    console.warn('DNR fast-path update failed for tab', numericTabId, err);
+    await updateTabDnrSessionRules(numericTabId, rules);
+    return false;
+  }
 }
 
 async function clearTabDnrSessionRules(tabId) {
@@ -1901,16 +1863,19 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 chrome.tabs.onCreated.addListener(async tab => {
-  if (creatingTabCount > 0 || initializingTabs.has(tab.id) || tabContainers.has(tab.id)) return;
+  // Tabs created by createContainerTabLocal() have neither an opener nor a container group yet and are
+  // registered by their creator. Do NOT skip tabs while creatingTabCount > 0: a child tab opened by a
+  // container tab during that window would otherwise run with the default cookie jar.
+  if (initializingTabs.has(tab.id) || tabContainers.has(tab.id)) return;
+
   let targetContainerName = null;
   let targetColor = 'blue';
-  let targetBadge = '🔵';
-
-  if (tab.openerTabId && tabContainers.has(tab.openerTabId)) {
-    const parentInfo = tabContainers.get(tab.openerTabId);
-    targetContainerName = parentInfo.containerName;
-    targetColor = parentInfo.color;
-    targetBadge = parentInfo.badge;
+  let targetBadge = COLOR_BADGES.blue;
+  const openerInfo = tab.openerTabId ? tabContainers.get(tab.openerTabId) : null;
+  if (openerInfo) {
+    targetContainerName = openerInfo.containerName;
+    targetColor = openerInfo.color;
+    targetBadge = openerInfo.badge;
   } else if (tab.groupId > 0 && groupContainers.has(tab.groupId)) {
     targetContainerName = groupContainers.get(tab.groupId);
     const entry = localVault.get(targetContainerName);
@@ -1919,32 +1884,39 @@ chrome.tabs.onCreated.addListener(async tab => {
       targetBadge = entry.badge;
     }
   }
+  if (!targetContainerName) return;
 
-  if (targetContainerName) {
-    const entry = ensureContainerInLocalVault(targetContainerName, targetColor);
-    const info = {
-      containerName: entry.name,
-      color: entry.color,
-      badge: targetBadge || entry.badge,
-      groupId: tab.groupId > 0 ? tab.groupId : undefined,
-      groupingInProgress: true,
-      initScript: buildInitScriptForLocalContainer(entry.name)
-    };
-    tabContainers.set(tab.id, info);
-    await persistVaultAndTabs();
-    const rules = buildDnrRulesForLocalContainerTab(entry.name, tab.id);
-    await updateTabDnrSessionRules(tab.id, rules);
-    await placeTabInContainerGroup(
-      tab.id,
-      tab.windowId,
-      entry.name,
-      info.color,
-      info.badge
-    );
-    await configureContainerDebuggerOnTab(tab.id, info);
-    await persistVaultAndTabs();
-    broadcastPopupState();
+  const entry = ensureContainerInLocalVault(targetContainerName, targetColor);
+  const info = {
+    containerName: entry.name,
+    color: entry.color,
+    badge: targetBadge || entry.badge,
+    groupId: tab.groupId > 0 ? tab.groupId : undefined,
+    groupingInProgress: true,
+    initScript: buildInitScriptForLocalContainer(entry.name)
+  };
+  tabContainers.set(tab.id, info);
+
+  // 1. Network isolation first.
+  await applyFreshTabDnrRules(tab.id, buildDnrRulesForLocalContainerTab(entry.name, tab.id));
+  // 2. Cookie and storage virtualization (debugger + init script). On failure this engages the
+  //    fail-closed block rule, so no reload is needed.
+  const configured = await configureContainerDebuggerOnTab(tab.id, info);
+  // 3. The child may have started loading before steps 1-2 finished (window.open(url), target=_blank).
+  //    Reload it so the document is fetched with container cookies and runs the init script.
+  //    Known limit: the very first request can still leave in the few milliseconds before step 1.
+  if (configured) {
+    const current = await chrome.tabs.get(tab.id).catch(() => null);
+    const loadingUrl = current?.pendingUrl || current?.url || tab.pendingUrl || tab.url || '';
+    if (/^https?:/i.test(loadingUrl)) {
+      await chrome.tabs.reload(tab.id).catch(() => {});
+    }
   }
+
+  await persistVaultAndTabs();
+  await placeTabInContainerGroup(tab.id, tab.windowId, entry.name, info.color, info.badge);
+  await persistVaultAndTabs();
+  broadcastPopupState();
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
@@ -2231,57 +2203,112 @@ chrome.debugger.onDetach.addListener(async (source, reason) => {
   sendToHub({ type: 'ext_debugger_detached', tabId, reason, reattached });
 });
 
+async function onHubAuthenticated() {
+  if (keepAliveTimer) clearInterval(keepAliveTimer);
+  keepAliveTimer = setInterval(() => {
+    sendToHub({ type: 'ping', ts: Date.now() });
+  }, KEEPALIVE_INTERVAL_MS);
+  await sessionRestorePromise;
+  syncLocalVaultToHub({ replace: false });
+  await sendTabsSnapshot();
+  broadcastPopupState();
+}
+
 async function connectHub() {
   if (isConnecting) return;
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
     return;
   }
-
   isConnecting = true;
-  try {
-    const healthResp = await fetch(HUB_HEALTH_URL, {
-      method: 'GET',
-      cache: 'no-store'
-    });
-    if (!healthResp.ok) {
-      isConnecting = false;
-      scheduleReconnect(4000);
-      return;
-    }
-  } catch {
-    isConnecting = false;
-    scheduleReconnect(4000);
-    return;
-  }
+
+  const pairing = await loadHubPairing();
+  hubPairing = pairing;
+  const port = pairing?.port || DEFAULT_HUB_PORT;
 
   try {
-    ws = hubToken
-      ? new WebSocket(HUB_WS_URL, [`chrometether-token.${hubToken}`])
-      : new WebSocket(HUB_WS_URL);
+    const healthResp = await fetch(`http://127.0.0.1:${port}/health`, { method: 'GET', cache: 'no-store' });
+    hubReachable = healthResp.ok;
   } catch {
-    isConnecting = false;
-    scheduleReconnect(4000);
-    return;
+    hubReachable = false;
   }
-
-  ws.onopen = async () => {
+  if (!hubReachable) {
     isConnecting = false;
-    if (keepAliveTimer) clearInterval(keepAliveTimer);
-    keepAliveTimer = setInterval(() => {
-      sendToHub({ type: 'ping', ts: Date.now() });
-    }, KEEPALIVE_INTERVAL_MS);
-
-    await sessionRestorePromise;
-    syncLocalVaultToHub({ replace: false });
-    await sendTabsSnapshot();
     broadcastPopupState();
+    scheduleReconnect(4000);
+    return;
+  }
+  if (!pairing) {
+    isConnecting = false;
+    setPairingState('unpaired');
+    broadcastPopupState();
+    scheduleReconnect(15000);
+    return;
+  }
+
+  let socket;
+  try {
+    socket = new WebSocket(`ws://127.0.0.1:${port}/ext`);
+  } catch {
+    isConnecting = false;
+    scheduleReconnect(4000);
+    return;
+  }
+  ws = socket;
+  hubAuthenticated = false;
+  let hubNonce = null;
+  let extNonce = null;
+
+  socket.onopen = () => {
+    isConnecting = false;
+    socket.send(JSON.stringify({ type: 'auth_hello', protocol: HUB_AUTH_PROTOCOL }));
   };
 
-  ws.onmessage = event => {
+  socket.onmessage = async event => {
+    if (ws !== socket) return;
+    let msg;
     try {
-      const msg = JSON.parse(String(event.data));
+      msg = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    if (!hubAuthenticated) {
+      try {
+        if (msg.type === 'auth_challenge' && !extNonce && typeof msg.hubNonce === 'string') {
+          hubNonce = msg.hubNonce;
+          extNonce = createNonce();
+          const mac = await computeAuthMac(pairing.token, 'ext', hubNonce, extNonce);
+          if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: 'auth_response', extNonce, mac }));
+          }
+        } else if (msg.type === 'auth_ok' && extNonce) {
+          const verified = await verifyAuthMac(pairing.token, 'hub', hubNonce, extNonce, msg.mac);
+          if (!verified) {
+            // Something answered on the hub port without knowing the token: never send it our vault.
+            setPairingState('hub_unverified');
+            socket.close();
+            return;
+          }
+          hubAuthenticated = true;
+          setPairingState('paired');
+          socket.send(JSON.stringify({ type: 'auth_confirm' }));
+          await onHubAuthenticated();
+        } else if (msg.type === 'auth_failed') {
+          setPairingState(msg.reason === 'invalid_token' ? 'invalid_token' : 'unpaired');
+        }
+      } catch {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
+    try {
       if (msg.type === 'hub_hello') {
-        if (msg.token) hubToken = msg.token;
         sessionRestorePromise.then(() => {
           if (Array.isArray(msg.containers)) {
             for (const c of msg.containers) {
@@ -2309,21 +2336,24 @@ async function connectHub() {
     }
   };
 
-  ws.onclose = () => {
-    isConnecting = false;
+  socket.onclose = () => {
+    if (ws !== socket) return; // superseded by a newer connection attempt
     ws = null;
+    isConnecting = false;
+    hubAuthenticated = false;
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
     }
     broadcastPopupState();
-    scheduleReconnect(4000);
+    const pairingProblem = pairingState === 'invalid_token' || pairingState === 'hub_unverified';
+    scheduleReconnect(pairingProblem ? 15000 : 4000);
   };
 
-  ws.onerror = () => {
+  socket.onerror = () => {
     isConnecting = false;
     try {
-      ws?.close();
+      socket.close();
     } catch {
       // ignore
     }
@@ -2345,8 +2375,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     connectHub();
     reconcileTabsAndGroupsWithChrome().then(() => {
       sendResponse({
-        bgVersion: '2.2.0',
-        connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+        bgVersion: '2.3.0',
+        ...getHubLinkState(),
         containers: getContainerSummaries(),
         activeContainerTabsCount: tabContainers.size
       });
@@ -2395,9 +2425,42 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
       sendResponse({
         ok: true,
-        connected: Boolean(ws && ws.readyState === WebSocket.OPEN),
+        ...getHubLinkState(),
         containers: getContainerSummaries()
       });
+    })();
+    return true;
+  }
+  if (msg?.type === 'popup_set_pairing_token') {
+    (async () => {
+      const token = String(msg.token || '').trim();
+      if (token) {
+        await chrome.storage.local.set({ hubPairingToken: token });
+      } else {
+        await chrome.storage.local.remove(['hubPairingToken', 'hubPairingPort']);
+      }
+      // Restart the handshake with the new token.
+      const previous = ws;
+      ws = null;
+      hubAuthenticated = false;
+      isConnecting = false;
+      pairingState = 'unpaired';
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      // The old socket's onclose ignores superseded sockets, so stop its keepalive here.
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
+      try {
+        previous?.close();
+      } catch {
+        // ignore
+      }
+      connectHub();
+      sendResponse({ ok: true });
     })();
     return true;
   }
