@@ -18,6 +18,7 @@
     "start-containers": "node src/containers-server/index.js",
     "start-hub": "node src/cdp-hub/server.js",
     "test": "node --test test/*.test.js",
+    "vendor:ext": "node scripts/vendor-extension.mjs",
     "test:network": "node test/smoke/reader-smoke.js && node bin/test-connection.js",
     "test-map": "node --test test/app-map.test.js",
     "test-reader": "node --test test/search-ddg.test.js test/fetch-markdown.test.js",
@@ -45,5 +46,8 @@
     "cheerio": "^1.0.0",
     "chrome-devtools-mcp": "1.9.0",
     "turndown": "^7.2.0"
+  },
+  "devDependencies": {
+    "tldts": "7.6.3"
   }
 }

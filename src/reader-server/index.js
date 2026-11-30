@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -8,6 +7,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { fetchMarkdown } from './fetch-markdown.js';
 import { searchDDG, normalizeDomain } from './search-ddg.js';
+import { isMainModule } from '../util/is-main.js';
 
 export const TOOL_DEFINITIONS = [
   {
@@ -160,7 +160,7 @@ export async function run() {
   console.error('tether-reader MCP server running on stdio');
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainModule(import.meta.url)) {
   run().catch((error) => {
     console.error('Fatal error running tether-reader MCP server:', error);
     process.exit(1);

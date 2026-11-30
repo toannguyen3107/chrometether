@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_HUB_PORT = 19222;
-export const HUB_VERSION = '2.0.0';
+export { HUB_VERSION } from './version.js';
 
 export function getHubPort() {
   const raw = process.env.CHROMETETHER_HUB_PORT;

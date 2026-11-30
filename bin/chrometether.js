@@ -2,7 +2,6 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { ContainerVault } from '../src/cdp-hub/container-vault.js';
 import {
   checkHubHealth,
   ensureHubDaemon,
@@ -19,7 +18,13 @@ import {
   getZCodeMcpConfigs,
   mergeMcpConfig
 } from '../src/installer/config-merger.js';
+import {
+  installFileWithBackup,
+  installManagedMarkdown,
+  installSkills
+} from '../src/installer/managed-files.js';
 import { getAgentPaths, getHome } from '../src/installer/paths.js';
+import { handleContainerToolCall } from '../src/containers-server/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -82,8 +87,16 @@ function handleStatus() {
   console.log('To install into all detected agents, run: node bin/chrometether.js install all\n');
 }
 
-function handleInstall(targetAgent = 'all', extraArgs = []) {
+async function handleInstall(targetAgent = 'all', extraArgs = []) {
   const forceAll = extraArgs.includes('--force');
+  let failures = 0;
+  const skillsBackupDir = agentId => path.join(getHome(), '.chrometether', 'backups', `${agentId}-skills`);
+  const reportSkills = (results, label) => {
+    for (const r of results) {
+      if (r.backup) console.log(`  ✔ Backed up your previous ${r.name} skill to ${r.backup}`);
+    }
+    console.log(`✔ Installed browser skills to ${label}`);
+  };
   console.log('\n=== INSTALLING CHROMETETHER MCP SERVERS ===\n');
   const agents = detectAgents();
   const allPaths = getAgentPaths();
@@ -130,6 +143,7 @@ function handleInstall(targetAgent = 'all', extraArgs = []) {
       const res = installAntigravity({ projectDir, agent });
       if (!res.success) {
         console.error(`  ❌ Failed to install Antigravity plugin: ${res.error}\n`);
+        failures += 1;
       }
       return;
     }
@@ -219,23 +233,24 @@ ${dtArgsYaml}
 
         const localSkillsDir = path.join(projectDir, 'skills');
         if (agent.skillsDir && fs.existsSync(localSkillsDir)) {
-          if (!fs.existsSync(agent.skillsDir)) {
-            fs.mkdirSync(agent.skillsDir, { recursive: true });
-          }
-          fs.cpSync(localSkillsDir, agent.skillsDir, { recursive: true });
+          reportSkills(
+            installSkills(localSkillsDir, agent.skillsDir, { backupDir: skillsBackupDir('dsh') }),
+            agent.skillsDir
+          );
         }
 
         const localAgentsMd = path.join(projectDir, 'AGENTS.md');
         if (agent.agentsMd && fs.existsSync(localAgentsMd)) {
-          fs.copyFileSync(localAgentsMd, agent.agentsMd);
+          const md = installManagedMarkdown(localAgentsMd, agent.agentsMd);
+          if (md.backup) console.log(`  ✔ Backup saved: ${md.backup}`);
         }
 
         console.log(`  ✔ Successfully configured DeepSeek Harness (dsh)! File: ${patchPath}`);
-        console.log(`  ✔ Copied browser skills to: ${agent.skillsDir}`);
         console.log(`  ✔ Set up agent instructions in: ${agent.agentsMd}\n`);
         return;
       } catch (err) {
         console.error(`  ❌ Failed to configure DeepSeek Harness (dsh): ${err.message}\n`);
+        failures += 1;
         return;
       }
     }
@@ -258,6 +273,7 @@ ${dtArgsYaml}
       console.log(`  ✔ Servers registered: ${result.serverKeys.join(', ')}\n`);
     } else {
       console.error(`  ❌ Failed to configure ${agent.name}: ${result.error}\n`);
+      failures += 1;
     }
   });
 
@@ -268,13 +284,13 @@ ${dtArgsYaml}
     const claudeSkillsDir = path.join(userHome, '.claude', 'skills');
     if (fs.existsSync(localSkillsDir)) {
       try {
-        if (!fs.existsSync(claudeSkillsDir)) {
-          fs.mkdirSync(claudeSkillsDir, { recursive: true });
-        }
-        fs.cpSync(localSkillsDir, claudeSkillsDir, { recursive: true });
-        console.log('✔ Copied official browser skills to ~/.claude/skills/ (chrome-devtools, a11y, lcp, memory, troubleshooting)');
-      } catch {
-        // ignore
+        reportSkills(
+          installSkills(localSkillsDir, claudeSkillsDir, { backupDir: skillsBackupDir('claude-code') }),
+          '~/.claude/skills/'
+        );
+      } catch (err) {
+        console.error(`  ❌ Failed to install skills into ~/.claude/skills/: ${err.message}`);
+        failures += 1;
       }
     }
   }
@@ -288,26 +304,25 @@ ${dtArgsYaml}
 
     if (fs.existsSync(localSkillsDir)) {
       try {
-        if (!fs.existsSync(zcodeSkillsDir)) {
-          fs.mkdirSync(zcodeSkillsDir, { recursive: true });
-        }
-        fs.cpSync(localSkillsDir, zcodeSkillsDir, { recursive: true });
-        console.log('✔ Copied official browser skills to ~/.zcode/skills/');
+        reportSkills(
+          installSkills(localSkillsDir, zcodeSkillsDir, { backupDir: skillsBackupDir('zcode') }),
+          '~/.zcode/skills/'
+        );
 
         if (fs.existsSync(localBrowserCmd)) {
-          if (!fs.existsSync(zcodeCommandsDir)) {
-            fs.mkdirSync(zcodeCommandsDir, { recursive: true });
-          }
-          fs.copyFileSync(localBrowserCmd, path.join(zcodeCommandsDir, 'browser.md'));
+          const cmd = installFileWithBackup(localBrowserCmd, path.join(zcodeCommandsDir, 'browser.md'));
+          if (cmd.backup) console.log(`  ✔ Backed up your previous browser.md to ${cmd.backup}`);
           console.log('✔ Installed /browser slash command in ~/.zcode/commands/browser.md');
         }
 
         if (fs.existsSync(localAgentsMd)) {
-          fs.copyFileSync(localAgentsMd, zcodeAgentsMd);
-          console.log('✔ Copied browser instructions to ~/.zcode/AGENTS.md');
+          const md = installManagedMarkdown(localAgentsMd, zcodeAgentsMd);
+          if (md.backup) console.log(`  ✔ Backed up your previous AGENTS.md to ${md.backup}`);
+          console.log('✔ Added ChromeTether instructions to ~/.zcode/AGENTS.md (your own text is kept)');
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        console.error(`  ❌ Failed to install ZCode skills and instructions: ${err.message}`);
+        failures += 1;
       }
     }
   }
@@ -319,6 +334,11 @@ ${dtArgsYaml}
   }
 
   console.log('----------------------------------------------------');
+  if (failures > 0) {
+    console.error(`❌ ChromeTether MCP configuration finished with ${failures} error(s). See the messages above.`);
+    process.exitCode = 1;
+    return;
+  }
   console.log('✔ ChromeTether MCP configuration complete!');
   console.log(`ℹ Companion Chrome Extension folder: ${path.join(projectDir, 'extension')}`);
   console.log('ℹ Next step: Copy the relevant rule file to your project:');
@@ -353,7 +373,7 @@ async function handleHub(subArgs = []) {
     console.log(`  Direct CDP Active:  ${health.directCdpConnected ? ' yes' : ' no'}`);
     console.log(`  Active MCP Clients: ${health.mcpClientsCount}`);
     console.log(`  Tracked Tabs:       ${health.tabsCount}`);
-    console.log(`  Containers:         ${health.containers?.length || 0}`);
+    console.log(`  Containers:         ${health.containersCount ?? health.containers?.length ?? 0}`);
     return;
   }
 
@@ -387,13 +407,23 @@ async function handleHub(subArgs = []) {
   showHelp();
 }
 
-function handleContainers(subArgs = []) {
+async function handleContainers(subArgs = []) {
   const sub = subArgs[0] || 'list';
   const asJson = subArgs.includes('--json');
-  const vault = new ContainerVault();
+  // Use a running hub, but never start one from the CLI: when no hub runs, the vault file is safe to edit.
+  const deps = {
+    ensureHubDaemon: async () => {
+      if (!(await checkHubHealth())) throw new Error('ChromeTether hub is not running');
+    }
+  };
+  const warnIfFile = res => {
+    if (res?.warning) console.warn(`! ${res.warning}`);
+  };
 
   if (sub === 'list') {
-    const list = vault.listContainers();
+    const res = await handleContainerToolCall('list_containers', {}, deps);
+    warnIfFile(res);
+    const list = res.containers || [];
     if (asJson) {
       console.log(JSON.stringify(list, null, 2));
       return;
@@ -412,76 +442,84 @@ function handleContainers(subArgs = []) {
 
   if (sub === 'create') {
     const name = subArgs[1];
-    const color = subArgs[2];
+    const color = subArgs[2] && !subArgs[2].startsWith('-') ? subArgs[2] : undefined;
     if (!name) {
       console.error('Usage: node bin/chrometether.js containers create <name> [color]');
-      process.exit(1);
+      process.exitCode = 1;
+      return;
     }
-    const entry = vault.ensureContainer(name, { color });
-    const info = vault.listContainers().find(c => c.name === entry.name) || entry;
+    const res = await handleContainerToolCall('create_container', { name, color, reserveNextContext: false }, deps);
+    warnIfFile(res);
+    const info = res.container;
     if (asJson) {
       console.log(JSON.stringify(info, null, 2));
     } else {
-      console.log(`✔ Container ready: ${info.badge} ${info.name} (MCP isolatedContext: ${info.mcpIsolatedContextName})`);
+      console.log(`✔ Container ready: ${info.badge || ''} ${info.name} (MCP isolatedContext: ${info.mcpIsolatedContextName})`);
     }
     return;
   }
 
-  if (sub === 'clear') {
+  if (sub === 'clear' || sub === 'delete') {
     const name = subArgs[1];
     if (!name) {
-      console.error('Usage: node bin/chrometether.js containers clear <name>');
-      process.exit(1);
+      console.error(`Usage: node bin/chrometether.js containers ${sub} <name>`);
+      process.exitCode = 1;
+      return;
     }
-    const ok = vault.clearContainer(name);
-    console.log(ok ? `✔ Cleared container "${name}".` : `ℹ Container "${name}" not found.`);
-    return;
-  }
-
-  if (sub === 'delete') {
-    const name = subArgs[1];
-    if (!name) {
-      console.error('Usage: node bin/chrometether.js containers delete <name>');
-      process.exit(1);
-    }
-    const ok = vault.deleteContainer(name);
-    console.log(ok ? `✔ Deleted container "${name}".` : `ℹ Container "${name}" not found.`);
+    const res = await handleContainerToolCall(sub === 'clear' ? 'clear_container' : 'delete_container', { name }, deps);
+    warnIfFile(res);
+    const ok = sub === 'clear' ? res.cleared : res.deleted;
+    console.log(
+      ok ? `✔ ${sub === 'clear' ? 'Cleared' : 'Deleted'} container "${name}".` : `ℹ Container "${name}" not found.`
+    );
     return;
   }
 
   showHelp();
 }
 
-switch (command) {
-  case 'status':
-    handleStatus();
-    break;
-  case 'install': {
-    const installArgs = args.slice(1);
-    const nonFlagArgs = installArgs.filter(a => !a.startsWith('-'));
-    const flagArgs = installArgs.filter(a => a.startsWith('-'));
-    handleInstall(nonFlagArgs[0] || 'all', flagArgs);
-    break;
+async function main() {
+  switch (command) {
+    case 'status':
+      await handleStatus();
+      break;
+    case 'install': {
+      const installArgs = args.slice(1);
+      const nonFlagArgs = installArgs.filter(a => !a.startsWith('-'));
+      const flagArgs = installArgs.filter(a => a.startsWith('-'));
+      await handleInstall(nonFlagArgs[0] || 'all', flagArgs);
+      break;
+    }
+    case 'hub':
+      await handleHub(args.slice(1));
+      break;
+    case 'containers':
+      await handleContainers(args.slice(1));
+      break;
+    case 'test':
+      await import('./test-connection.js');
+      break;
+    case 'start-reader': {
+      // The server modules only self-start when run directly, so start them explicitly here.
+      const { run } = await import('../src/reader-server/index.js');
+      await run();
+      break;
+    }
+    case 'start-containers': {
+      const { startContainersMcpServer } = await import('../src/containers-server/index.js');
+      await startContainersMcpServer();
+      break;
+    }
+    case 'help':
+    case '--help':
+    case '-h':
+    default:
+      showHelp();
+      break;
   }
-  case 'hub':
-    handleHub(args.slice(1));
-    break;
-  case 'containers':
-    handleContainers(args.slice(1));
-    break;
-  case 'test':
-    import('./test-connection.js');
-    break;
-  case 'start-reader':
-    import('../src/reader-server/index.js');
-    break;
-  case 'start-containers':
-    import('../src/containers-server/index.js');
-    break;
-  case 'help':
-  case '--help':
-  case '-h':
-  default:
-    showHelp();
-    break;
 }
+
+main().catch(err => {
+  console.error(`❌ ${err.message}`);
+  process.exitCode = 1;
+});

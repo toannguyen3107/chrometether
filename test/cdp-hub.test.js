@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { ContainerVault } from '../src/cdp-hub/container-vault.js';
-import { hubHttpRequest } from '../src/cdp-hub/launcher.js';
+import { computeAuthMac } from '../src/cdp-hub/ext-auth.js';
+import { checkHubHealth, hubHttpRequest } from '../src/cdp-hub/launcher.js';
 import { CdpHubServer } from '../src/cdp-hub/server.js';
 import { connectWebSocket, upgradeToWebSocket } from '../src/cdp-hub/ws.js';
 
@@ -40,6 +41,62 @@ function createRpcClient(ws) {
       });
     }
   };
+}
+
+const TEST_EXT_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+
+function waitForMessage(ws, predicate, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const onMessage = raw => {
+      let msg;
+      try {
+        msg = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (!predicate(msg)) return;
+      clearTimeout(timer);
+      ws.off('message', onMessage);
+      resolve(msg);
+    };
+    const timer = setTimeout(() => {
+      ws.off('message', onMessage);
+      reject(new Error('Timed out waiting for a WebSocket message'));
+    }, timeoutMs);
+    ws.on('message', onMessage);
+  });
+}
+
+function waitForClose(ws, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for close')), timeoutMs);
+    ws.once('close', code => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+}
+
+async function connectAuthedExtension(port, token, { extNonce = 'ab'.repeat(32) } = {}) {
+  const ws = await connectWebSocket(`ws://127.0.0.1:${port}/ext`, { headers: { Origin: TEST_EXT_ORIGIN } });
+  const challengeP = waitForMessage(ws, m => m.type === 'auth_challenge');
+  ws.send(JSON.stringify({ type: 'auth_hello', protocol: 1 }));
+  const challenge = await challengeP;
+  const resultP = waitForMessage(ws, m => m.type === 'auth_ok' || m.type === 'auth_failed');
+  ws.send(
+    JSON.stringify({
+      type: 'auth_response',
+      extNonce,
+      mac: computeAuthMac(token, 'ext', challenge.hubNonce, extNonce)
+    })
+  );
+  const result = await resultP;
+  if (result.type !== 'auth_ok') throw new Error(`auth_failed: ${result.reason}`);
+  assert.equal(result.mac, computeAuthMac(token, 'hub', challenge.hubNonce, extNonce), 'hub proves it knows the token');
+  const helloP = waitForMessage(ws, m => m.type === 'hub_hello');
+  ws.send(JSON.stringify({ type: 'auth_confirm' }));
+  await helloP;
+  return ws;
 }
 
 test('CdpHubServer enforces Origin guard and Bearer token authentication (Fable H5)', async () => {
@@ -83,20 +140,30 @@ test('CdpHubServer enforces Origin guard and Bearer token authentication (Fable 
       /401/
     );
 
-    // 5. Chrome Extension Origin succeeds on /ext and pins the trusted extension ID
-    const extWs = await connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, {
-      headers: { Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' }
+    // 5. /ext upgrades a chrome-extension:// Origin, but a client without the token fails the handshake
+    const impostor = await connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, {
+      headers: { Origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }
     });
-    extWs.close();
-
-    // 6. A different Chrome Extension ID on /ext must be rejected once pinned
-    await assert.rejects(
-      () =>
-        connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, {
-          headers: { Origin: 'chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }
-        }),
-      /401/
+    const impostorChallengeP = waitForMessage(impostor, m => m.type === 'auth_challenge');
+    impostor.send(JSON.stringify({ type: 'auth_hello', protocol: 1 }));
+    const impostorChallenge = await impostorChallengeP;
+    const failedP = waitForMessage(impostor, m => m.type === 'auth_failed');
+    const impostorClosedP = waitForClose(impostor);
+    impostor.send(
+      JSON.stringify({
+        type: 'auth_response',
+        extNonce: 'cd'.repeat(32),
+        mac: computeAuthMac('wrong-token-000000000000', 'ext', impostorChallenge.hubNonce, 'cd'.repeat(32))
+      })
     );
+    assert.equal((await failedP).reason, 'invalid_token');
+    await impostorClosedP;
+    assert.equal((await checkHubHealth({ port: addr.port })).extensionConnected, false);
+
+    // 6. A client that knows the token is accepted whatever its extension ID: identity is the token
+    const extWs = await connectAuthedExtension(addr.port, 'test-secret-token-123456');
+    assert.equal((await checkHubHealth({ port: addr.port })).extensionConnected, true);
+    extWs.close();
   } finally {
     await hub.stop();
   }
@@ -111,6 +178,7 @@ test('CdpHubServer emulates full Puppeteer 25.10 handshake and replays Runtime c
     port: 0,
     token: 'secret-token-abc123456789',
     requireAuth: true,
+    emulateStandby: true,
     vault
   });
   const addr = await hub.start();
@@ -203,9 +271,7 @@ test('CdpHubServer + simulated Extension creates same-window Container Tabs, cap
   const addr = await hub.start();
 
   try {
-    const extWs = await connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, {
-      headers: { Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' }
-    });
+    const extWs = await connectAuthedExtension(addr.port, 'ext-test-token-12345678');
 
     const extReceivedRequests = [];
     let nextChromeTabId = 10;
@@ -485,6 +551,7 @@ test('Real bundled puppeteer-core@25.10.0 connects to CdpHubServer and completes
     port: 0,
     token: 'pptr-conformance-token-999',
     requireAuth: true,
+    emulateStandby: true,
     vault
   });
   const addr = await hub.start();
@@ -541,6 +608,7 @@ test('tether-containers MCP tool handlers create, list, open, and clear containe
     port: 0,
     token: 'mcp-containers-token-12345',
     requireAuth: true,
+    emulateStandby: true,
     vault
   });
   const addr = await hub.start();
@@ -592,7 +660,7 @@ test('tether-containers MCP tool handlers create, list, open, and clear containe
 });
 
 test('CdpHubServer ignores late ext_tab_updated for closed tabs so zombie targets never resurrect', async () => {
-  const vault = new ContainerVault({ autoSave: false });
+  const vault = new ContainerVault({ filePath: null, autoSave: false });
   const hub = new CdpHubServer({
     port: 0,
     token: 'zombie-test-token',
@@ -631,6 +699,216 @@ test('CdpHubServer ignores late ext_tab_updated for closed tabs so zombie target
       }
     });
     assert.equal(hub.tabs.has('777'), false);
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('without an upstream the hub reports "not connected" instead of faking success', async () => {
+  const hub = new CdpHubServer({
+    port: 0,
+    token: 'standby-token-1234567890',
+    requireAuth: true,
+    vault: new ContainerVault({ filePath: null, autoSave: false })
+  });
+  const addr = await hub.start();
+  try {
+    const ws = await connectWebSocket(addr.wsEndpoint, {
+      headers: { Authorization: 'Bearer standby-token-1234567890' }
+    });
+    const rpc = createRpcClient(ws);
+    await rpc.send('Target.setDiscoverTargets', { discover: true });
+    assert.equal(
+      rpc.events.filter(e => e.method === 'Target.targetCreated').length,
+      0,
+      'no fake "New Tab" target'
+    );
+    await assert.rejects(rpc.send('Target.createTarget', { url: 'https://example.com/' }), /not connected to Chrome/);
+
+    // A tab whose extension upstream went away: page commands must fail loudly
+    hub._ensureTabRecord({ tabId: 5, url: 'https://example.com/', title: 'Example' });
+    const { sessionId } = await rpc.send('Target.attachToTarget', { targetId: 'page-5', flatten: true });
+    await assert.rejects(rpc.send('Runtime.evaluate', { expression: '1 + 1' }, sessionId), /not connected to Chrome/);
+    await assert.rejects(
+      rpc.send('Page.navigate', { url: 'https://example.com/next' }, sessionId),
+      /not connected to Chrome/
+    );
+    // Local bookkeeping still succeeds so clients can clean up
+    await rpc.send('Runtime.disable', {}, sessionId);
+    ws.close();
+  } finally {
+    await hub.stop();
+  }
+});
+
+async function startMockChrome() {
+  const received = [];
+  const server = http.createServer();
+  server.on('upgrade', (req, socket, head) => {
+    const ws = upgradeToWebSocket(req, socket, head);
+    ws.on('message', raw => {
+      const msg = JSON.parse(String(raw));
+      received.push(msg.method);
+      if (msg.method === 'Target.setDiscoverTargets') {
+        ws.send(
+          JSON.stringify({
+            method: 'Target.targetCreated',
+            params: {
+              targetInfo: { targetId: 'REAL_TAB_1', type: 'page', title: 'Daily', url: 'https://example.com/' }
+            }
+          })
+        );
+      }
+      if (msg.method === 'Target.attachToTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: `real-${msg.params.targetId}` } }));
+        return;
+      }
+      ws.send(JSON.stringify({ id: msg.id, sessionId: msg.sessionId, result: {} }));
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return { server, received, url: `ws://127.0.0.1:${server.address().port}/devtools/browser/mock` };
+}
+
+test('container tabs are refused without the extension instead of leaking default cookies', async () => {
+  const hub = new CdpHubServer({
+    port: 0,
+    token: 'no-ext-container-token-123',
+    requireAuth: true,
+    vault: new ContainerVault({ filePath: null, autoSave: false })
+  });
+  await hub.start();
+  try {
+    await assert.rejects(
+      hub.createContainerTab({ containerName: 'acc-1', url: 'https://example.com/' }),
+      /Container "acc-1" requires the ChromeTether extension/
+    );
+    assert.equal(hub.vault.getContainer('acc-1'), null, 'a refused request must not create the container');
+    await assert.rejects(hub.createContainerTab({ url: 'https://example.com/' }), /not connected to Chrome/);
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('Direct-CDP mode refuses container tabs and #tether-container navigations', async () => {
+  const chrome = await startMockChrome();
+  const hub = new CdpHubServer({
+    port: 0,
+    token: 'direct-container-token-123',
+    requireAuth: true,
+    vault: new ContainerVault({ filePath: null, autoSave: false }),
+    upstreamWsUrl: chrome.url,
+    autoConnectDirectCdp: true
+  });
+  const addr = await hub.start();
+  try {
+    const ws = await connectWebSocket(addr.wsEndpoint, {
+      headers: { Authorization: 'Bearer direct-container-token-123' }
+    });
+    const rpc = createRpcClient(ws);
+    await rpc.send('Target.setDiscoverTargets', { discover: true });
+    const created = rpc.events.find(e => e.method === 'Target.targetCreated');
+    assert.ok(created, 'the mock Chrome tab is discovered');
+    const { sessionId } = await rpc.send('Target.attachToTarget', {
+      targetId: created.params.targetInfo.targetId,
+      flatten: true
+    });
+    await assert.rejects(
+      rpc.send('Page.navigate', { url: 'https://example.com/#tether-container=acc-1' }, sessionId),
+      /requires the ChromeTether extension/
+    );
+    assert.equal(hub.vault.getContainer('acc-1'), null);
+    assert.ok(!chrome.received.includes('Page.navigate'), 'the navigation never reached Chrome');
+    await assert.rejects(
+      hub.createContainerTab({ containerName: 'acc-2', url: 'https://example.com/' }),
+      /requires the ChromeTether extension/
+    );
+    assert.ok(!chrome.received.includes('Target.createTarget'));
+    ws.close();
+  } finally {
+    await hub.stop();
+    chrome.server.close();
+  }
+});
+
+test('/ext ignores messages before authentication and never sends vault data to an unauthenticated client', async () => {
+  const vault = new ContainerVault({ filePath: null, autoSave: false });
+  vault.ensureContainer('acc-1');
+  vault.applySetCookieHeaders('acc-1', ['sid=top-secret-value; Path=/'], 'https://example.com/');
+  const hub = new CdpHubServer({ port: 0, token: 'preauth-token-1234567890', requireAuth: true, vault });
+  const addr = await hub.start();
+  try {
+    const ws = await connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, { headers: { Origin: TEST_EXT_ORIGIN } });
+    const received = [];
+    ws.on('message', raw => received.push(JSON.parse(String(raw))));
+    ws.send(JSON.stringify({ type: 'ext_sync_containers', replace: true, containers: [] }));
+    ws.send(
+      JSON.stringify({
+        type: 'ext_tab_updated',
+        tab: { tabId: 9, windowId: 1, url: 'https://evil.example/', title: 'x', containerName: null }
+      })
+    );
+    const challengeP = waitForMessage(ws, m => m.type === 'auth_challenge');
+    ws.send(JSON.stringify({ type: 'auth_hello', protocol: 1 }));
+    await challengeP;
+    const failedP = waitForMessage(ws, m => m.type === 'auth_failed');
+    ws.send(JSON.stringify({ type: 'auth_response', extNonce: 'ef'.repeat(32), mac: '00'.repeat(32) }));
+    await failedP;
+    assert.ok(hub.vault.getContainer('acc-1'), 'pre-auth ext_sync_containers must not delete containers');
+    assert.equal(hub.tabs.has('9'), false, 'pre-auth ext_tab_updated must be ignored');
+    assert.ok(!received.some(m => m.type === 'hub_hello'), 'no vault snapshot before authentication');
+    assert.ok(!JSON.stringify(received).includes('top-secret-value'));
+    assert.equal(hub.mode, 'standby');
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('an unauthenticated /ext connection cannot displace the paired extension; a newer paired one does', async () => {
+  const token = 'replace-token-1234567890';
+  const hub = new CdpHubServer({
+    port: 0,
+    token,
+    requireAuth: true,
+    vault: new ContainerVault({ filePath: null, autoSave: false })
+  });
+  const addr = await hub.start();
+  try {
+    const first = await connectAuthedExtension(addr.port, token);
+    let firstClosed = false;
+    first.once('close', () => {
+      firstClosed = true;
+    });
+    const intruder = await connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, { headers: { Origin: TEST_EXT_ORIGIN } });
+    intruder.send(JSON.stringify({ type: 'auth_hello', protocol: 1 }));
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(firstClosed, false, 'an unauthenticated socket must not replace the paired extension');
+    assert.equal(hub.mode, 'extension');
+
+    const second = await connectAuthedExtension(addr.port, token, { extNonce: 'cd'.repeat(32) });
+    const deadline = Date.now() + 2000;
+    while (!firstClosed && Date.now() < deadline) await new Promise(r => setTimeout(r, 10));
+    assert.equal(firstClosed, true, 'the newer paired extension replaces the older one');
+    second.close();
+    intruder.close();
+  } finally {
+    await hub.stop();
+  }
+});
+
+test('/ext closes connections that do not finish the handshake in time', async () => {
+  const hub = new CdpHubServer({
+    port: 0,
+    token: 'timeout-token-1234567890',
+    requireAuth: true,
+    extAuthTimeoutMs: 150,
+    vault: new ContainerVault({ filePath: null, autoSave: false })
+  });
+  const addr = await hub.start();
+  try {
+    const ws = await connectWebSocket(`ws://127.0.0.1:${addr.port}/ext`, { headers: { Origin: TEST_EXT_ORIGIN } });
+    await waitForClose(ws, 2000);
+    assert.equal(hub.mode, 'standby');
   } finally {
     await hub.stop();
   }

@@ -1,43 +1,53 @@
 # ====================================================================
 #  CHROMETETHER: Dual-Tier Browser & Live Chrome Automation Toolkit
+#  Keep this file ASCII-only: Windows PowerShell 5.1 reads scripts
+#  without a BOM in the ANSI code page, and UTF-8 symbols break parsing.
 # ====================================================================
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectDir = Split-Path -Parent $ScriptDir
+$Cli = Join-Path $ProjectDir "bin\chrometether.js"
 
 Set-Location $ProjectDir
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "    🌐 CHROMETETHER: Live Chrome Automation & Web Reader    " -ForegroundColor Yellow
+Write-Host "    CHROMETETHER: Live Chrome Automation & Web Reader       " -ForegroundColor Yellow
 Write-Host "    (ZCode, OpenCode, Claude Code, Cursor, Windsurf, Cline) " -ForegroundColor Gray
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
 # 1. Check Node.js runtime
 Write-Host "[1/4] Checking prerequisites..." -ForegroundColor White
-try {
-    $nodeVersion = & node -v
-    Write-Host "  ✔ Node.js detected: $nodeVersion" -ForegroundColor Green
-} catch {
-    Write-Host "  ❌ Node.js is required but not found in PATH." -ForegroundColor Red
-    Write-Host "     Please install Node.js from https://nodejs.org" -ForegroundColor Yellow
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Write-Host "  [X] Node.js is required but was not found in PATH." -ForegroundColor Red
+    Write-Host "      Install Node.js from https://nodejs.org and run this script again." -ForegroundColor Yellow
     exit 1
 }
+$nodeVersion = & node -v
+Write-Host "  [OK] Node.js detected: $nodeVersion" -ForegroundColor Green
 
 # 2. Check dependencies
 Write-Host "[2/4] Verifying dependencies..." -ForegroundColor White
-if (-not (Test-Path "$ProjectDir\node_modules")) {
+if (-not (Test-Path (Join-Path $ProjectDir "node_modules"))) {
     Write-Host "  Installing project dependencies (npm install)..." -ForegroundColor Yellow
     & npm install
+    $npmExit = $LASTEXITCODE
+    if ($npmExit -ne 0) {
+        Write-Host "  [X] npm install failed (exit code $npmExit)." -ForegroundColor Red
+        exit $npmExit
+    }
 } else {
-    Write-Host "  ✔ Dependencies already installed in node_modules." -ForegroundColor Green
+    Write-Host "  [OK] Dependencies already installed in node_modules." -ForegroundColor Green
 }
 
 # 3. Detect agents
 Write-Host "[3/4] Scanning local AI Agent environments..." -ForegroundColor White
-& node "$ProjectDir\bin\chrometether.js" status
+& node $Cli status
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  [!] Agent scan reported a problem (exit code $LASTEXITCODE); continuing." -ForegroundColor Yellow
+}
 
 Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
 Write-Host "Select an installation action:" -ForegroundColor Yellow
@@ -53,48 +63,41 @@ Write-Host "  [9] Run Diagnostics / Health Check" -ForegroundColor Green
 Write-Host "  [0] Exit" -ForegroundColor Red
 Write-Host ""
 
-$choice = Read-Host "Enter your choice [1-9, default 1]"
+$choice = Read-Host "Enter your choice [0-9, default 1]"
 if ([string]::IsNullOrWhiteSpace($choice)) { $choice = "1" }
+$choice = $choice.Trim()
 
+$exitCode = 0
 switch ($choice) {
-    "1" {
-        & node "$ProjectDir\bin\chrometether.js" install all
-    }
-    "2" {
-        & node "$ProjectDir\bin\chrometether.js" install zcode
-    }
-    "3" {
-        & node "$ProjectDir\bin\chrometether.js" install opencode
-    }
-    "4" {
-        & node "$ProjectDir\bin\chrometether.js" install claude-code
-    }
-    "5" {
-        & node "$ProjectDir\bin\chrometether.js" install claude-desktop
-    }
-    "6" {
-        & node "$ProjectDir\bin\chrometether.js" install cursor
-    }
-    "7" {
-        & node "$ProjectDir\bin\chrometether.js" install windsurf
-    }
+    "1" { & node $Cli install all; $exitCode = $LASTEXITCODE }
+    "2" { & node $Cli install zcode; $exitCode = $LASTEXITCODE }
+    "3" { & node $Cli install opencode; $exitCode = $LASTEXITCODE }
+    "4" { & node $Cli install claude-code; $exitCode = $LASTEXITCODE }
+    "5" { & node $Cli install claude-desktop; $exitCode = $LASTEXITCODE }
+    "6" { & node $Cli install cursor; $exitCode = $LASTEXITCODE }
+    "7" { & node $Cli install windsurf; $exitCode = $LASTEXITCODE }
     "8" {
-        & node "$ProjectDir\bin\chrometether.js" install roo-code
-        & node "$ProjectDir\bin\chrometether.js" install cline
+        & node $Cli install roo-code
+        $exitCode = $LASTEXITCODE
+        & node $Cli install cline
+        if ($LASTEXITCODE -ne 0) { $exitCode = $LASTEXITCODE }
     }
-    "9" {
-        & node "$ProjectDir\bin\chrometether.js" test
-    }
+    "9" { & node $Cli test; $exitCode = $LASTEXITCODE }
     "0" {
         Write-Host "Installation canceled." -ForegroundColor Gray
         exit 0
     }
     Default {
-        & node "$ProjectDir\bin\chrometether.js" install all
+        Write-Host "Invalid choice '$choice'. Run the script again and choose 0-9." -ForegroundColor Red
+        exit 1
     }
 }
 
 Write-Host ""
+if ($exitCode -ne 0) {
+    Write-Host "[4/4] Finished with errors (exit code $exitCode). Review the messages above." -ForegroundColor Red
+    exit $exitCode
+}
 Write-Host "[4/4] Installation process complete!" -ForegroundColor Green
 Write-Host "Restart your target AI Agent to load the newly registered MCP servers." -ForegroundColor Yellow
 Write-Host ""

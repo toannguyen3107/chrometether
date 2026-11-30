@@ -9,3 +9,6 @@ logs/
 .env*
 .DS_Store
 Thumbs.db
+
+# Hub pairing secret written by the hub for the unpacked extension
+extension/hub-token.json
