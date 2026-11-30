@@ -49,6 +49,7 @@ Thay vì mở cửa sổ Chrome mới cho mỗi profile, ChromeTether cho phép 
 * **Bảo vệ tuyệt đối phiên đăng nhập gốc**: Dùng Manifest V3 `declarativeNetRequest` session rules khóa theo `tabIds` để gỡ header `Set-Cookie` trên các tab container **trước** khi Chrome ghi vào Cookie Jar mặc định của trình duyệt, đồng thời bắt `Set-Cookie` nguyên bản lưu vào `~/.chrometether/containers.json` (ghi atomic với quyền `0o600`).
 * **Cô lập Cookie & Storage theo từng Tab**: Tự động gắn header `Cookie` riêng của từng container ở tầng mạng (`modifyHeaders` `set`) và ảo hóa `document.cookie`, `window.cookieStore`, `localStorage`, `sessionStorage` qua `Page.addScriptToEvaluateOnNewDocument`, đồng thời tắt HTTP cache và Service Worker trong các tab container.
 * **Cơ chế Fail-Closed an toàn**: Nếu `chrome.debugger` bị ngắt kết nối bất ngờ trên một tab container, extension lập tức tự gắn lại hoặc kích hoạt rule DNR `block` cho `tabId` đó để không bao giờ rò rỉ request bằng cookie mặc định.
+* **Tab mới vào đúng container**: Tab do một trang container mở ra (link `target="_blank"`, `window.open`, cửa sổ popup) sẽ vào container của trang đó, kể cả khi tab đang active thuộc container khác. Tab mà Chrome tạo ngay trong tab group của một container (ví dụ **New tab in group**) sẽ vào container đó. Mọi tab mới khác (nút New tab, `Ctrl+T`, bookmark mở trong tab mới, hoặc `new_page` không chỉ định container) mở như tab thường với cookie mặc định.
 * **3 Cách để AI Agent mở Tab Container**:
   1. Gọi `open_container_page({ container: "acc-1", url: "https://example.com", background: true })` từ MCP `tether-containers`.
   2. Gọi `create_container({ name: "acc-1", color: "blue" })` rồi gọi `new_page({ url: "https://example.com", isolatedContext: "acc-1" })`.
@@ -101,6 +102,7 @@ node bin/chrometether.js hub status
 2. Bật công tắc **Developer mode** (Chế độ dành cho nhà phát triển) ở góc trên bên phải.
 3. Bấm **Load unpacked** (Tải tiện ích đã giải nén) và chọn thư mục [`extension/`](extension/) nằm trong thư mục `chrometether`.
 4. Bạn có thể bấm vào biểu tượng **ChromeTether Containers** trên thanh công cụ bất cứ lúc nào để mở nhanh Tab Container mới (`🔵 acc-1`, `🟠 acc-2`) hoặc chuyển đổi tab hiện tại sang Container.
+5. Sau khi cập nhật ChromeTether, bấm nút reload (⟳) trên thẻ extension trong `chrome://extensions` để Chrome nạp code và quyền mới.
 
 ### Cách 2 (Dùng `chrome://inspect` sẵn có — Phase 0 Multiplexer)
 1. Mở Google Chrome, truy cập `chrome://inspect/#remote-debugging`.

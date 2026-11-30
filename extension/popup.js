@@ -371,9 +371,10 @@ chrome.runtime.onMessage.addListener(msg => {
 });
 // Chrome keeps running the old service worker of an unpacked extension until the extension is
 // reloaded, while this popup is read from disk on every open. Reload once when the worker predates
-// this popup (an older worker cannot pair with the current hub). The timestamp guard prevents a
-// reload loop if the two versions ever drift apart.
-const EXPECTED_BG_VERSION = '2.3.0';
+// this popup: before 2.3.0 it cannot pair with the current hub, before 2.4.0 it puts some child tabs in
+// the wrong container, and a reload also applies new manifest permissions. The timestamp guard
+// prevents a reload loop if the two versions ever drift apart.
+const EXPECTED_BG_VERSION = '2.4.0';
 const LAST_WORKER_RELOAD_KEY = 'chrometether:lastWorkerReload';
 
 function isOlderVersion(actual, expected) {
