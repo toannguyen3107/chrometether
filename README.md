@@ -49,6 +49,7 @@ Instead of opening separate Chrome windows for each isolated context, ChromeTeth
 * **Zero Default-Jar Pollution**: Uses Manifest V3 `declarativeNetRequest` session rules scoped by `tabIds` to strip `Set-Cookie` headers from container responses *before* Chrome commits them to your default profile cookie jar, while capturing raw `Set-Cookie` headers into `~/.chrometether/containers.json` (`0o600` atomic writes).
 * **Deterministic Cookie & Storage Isolation**: Injects per-container `Cookie` headers at the network layer (`modifyHeaders` `set`) and virtualizes `document.cookie`, `window.cookieStore`, `localStorage`, and `sessionStorage` via `Page.addScriptToEvaluateOnNewDocument`, with HTTP cache and site service workers disabled in container tabs.
 * **Fail-Closed Detach Safety**: If `chrome.debugger` detaches unexpectedly on a container tab, the extension immediately re-attaches or engages a fail-closed `declarativeNetRequest` block rule for that `tabId` so it never leaks requests with default cookies.
+* **Predictable New-Tab Containers**: A tab opened by a container page (a `target="_blank"` link, `window.open`, or a popup window) joins that page's container, even while a tab from another container is active. A tab Chrome creates inside a container's tab group (for example **New tab in group**) joins that container. Every other new tab (the new tab button, `Ctrl+T`, a bookmark opened in a new tab, or `new_page` without a container) opens as a normal tab with your default cookies.
 * **3 Ways for Agents to Open Container Tabs**:
   1. Call `open_container_page({ container: "acc-1", url: "https://example.com", background: true })` from `tether-containers`.
   2. Call `create_container({ name: "acc-1", color: "blue" })` followed by `new_page({ url: "https://example.com", isolatedContext: "acc-1" })`.
@@ -113,6 +114,7 @@ node bin/chrometether.js hub status
 2. Enable **Developer mode** (top-right toggle).
 3. Click **Load unpacked** and select the [`extension/`](extension/) folder inside your `chrometether` directory.
 4. Click the **ChromeTether Containers** icon in your toolbar anytime to open new color-coded Container Tabs (`🔵 acc-1`, `🟠 acc-2`) or convert the current tab.
+5. After updating ChromeTether, click the reload icon (⟳) on the extension's card in `chrome://extensions` so Chrome loads the new code and permissions.
 
 ### Method B (Built-In Chrome Inspect — Phase 0 Multiplexer)
 1. Open Google Chrome and navigate to `chrome://inspect/#remote-debugging`.

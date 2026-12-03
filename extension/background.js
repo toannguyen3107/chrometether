@@ -65,7 +65,9 @@ function normalizeName(raw) {
   return cleaned || 'acc-1';
 }
 
-function ensureContainerInLocalVault(rawName, color = 'blue') {
+// Without a color an existing container keeps its own (a new one starts blue). A 'blue' default here
+// used to repaint orange or green containers whenever an init script was built or a cookie captured.
+function ensureContainerInLocalVault(rawName, color = null) {
   const name = normalizeName(rawName);
   deletedContainerNames.delete(name);
   let entry = localVault.get(name);
@@ -1862,62 +1864,165 @@ chrome.webRequest.onHeadersReceived.addListener(
   ['responseHeaders', 'extraHeaders']
 );
 
-chrome.tabs.onCreated.addListener(async tab => {
-  // Tabs created by createContainerTabLocal() have neither an opener nor a container group yet and are
-  // registered by their creator. Do NOT skip tabs while creatingTabCount > 0: a child tab opened by a
-  // container tab during that window would otherwise run with the default cookie jar.
-  if (initializingTabs.has(tab.id) || tabContainers.has(tab.id)) return;
+// Container of a tab that ChromeTether did not create itself.
+//
+// chrome.tabs.Tab.openerTabId is NOT the tab that opened it: Chrome reports the tab that was active
+// when the new tab appeared. Measured on Chrome 158: a tab opened by a background container tab
+// (window.open, target=_blank) reports the active tab, even one from another container, and so do
+// tabs created with Target.createTarget. The container therefore comes from:
+//   1. webNavigation.onCreatedNavigationTarget, which names the real source tab of a tab opened by a
+//      page (window.open, target=_blank and noopener links, popup windows). It arrives right after
+//      tabs.onCreated, possibly before it.
+//   2. The tab group Chrome created the tab in: Chrome puts a page-opened tab in its source tab's group,
+//      and "New tab in group" creates the tab there.
+// A tab with neither (new tab button, Ctrl+T, bookmarks, Target.createTarget) stays in the default jar.
+const NAV_TARGET_SOURCE_TTL_MS = 60000;
+const navTargetSources = new Map(); // new tabId -> { sourceTabId, at }
+const tabAssignments = new Map(); // tabId -> Promise of the in-flight container assignment
 
-  let targetContainerName = null;
-  let targetColor = 'blue';
-  let targetBadge = COLOR_BADGES.blue;
-  const openerInfo = tab.openerTabId ? tabContainers.get(tab.openerTabId) : null;
-  if (openerInfo) {
-    targetContainerName = openerInfo.containerName;
-    targetColor = openerInfo.color;
-    targetBadge = openerInfo.badge;
-  } else if (tab.groupId > 0 && groupContainers.has(tab.groupId)) {
-    targetContainerName = groupContainers.get(tab.groupId);
-    const entry = localVault.get(targetContainerName);
-    if (entry) {
-      targetColor = entry.color;
-      targetBadge = entry.badge;
-    }
+function rememberNavTargetSource(tabId, sourceTabId) {
+  const now = Date.now();
+  for (const [id, entry] of navTargetSources) {
+    if (now - entry.at > NAV_TARGET_SOURCE_TTL_MS) navTargetSources.delete(id);
   }
-  if (!targetContainerName) return;
+  navTargetSources.set(tabId, { sourceTabId, at: now });
+}
 
-  const entry = ensureContainerInLocalVault(targetContainerName, targetColor);
+// Container assignments of one tab run one after another, so a correction never interleaves with the
+// first setup of the same tab.
+function queueTabAssignment(tabId, task) {
+  const prev = tabAssignments.get(tabId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  tabAssignments.set(tabId, next);
+  next
+    .catch(() => {})
+    .finally(() => {
+      if (tabAssignments.get(tabId) === next) tabAssignments.delete(tabId);
+    });
+  return next;
+}
+
+// Reloads the tab when it already started loading a web page, so the document is fetched again with
+// the container's cookies and runs the init script. Returns the tab (or null when it is gone).
+async function reloadIfLoadingWebPage(tabId) {
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  const loadingUrl = current?.pendingUrl || current?.url || '';
+  if (/^https?:/i.test(loadingUrl)) {
+    await chrome.tabs.reload(tabId).catch(() => {});
+  }
+  return current;
+}
+
+async function adoptTabIntoContainer(tabId, containerName, { windowId, groupId } = {}) {
+  const entry = ensureContainerInLocalVault(containerName);
   const info = {
     containerName: entry.name,
     color: entry.color,
-    badge: targetBadge || entry.badge,
-    groupId: tab.groupId > 0 ? tab.groupId : undefined,
+    badge: entry.badge,
+    groupId: groupId > 0 ? groupId : undefined,
     groupingInProgress: true,
-    initScript: buildInitScriptForLocalContainer(entry.name)
+    // Built by configureContainerDebuggerOnTab(), after the DNR rules are in place.
+    initScript: null
   };
-  tabContainers.set(tab.id, info);
+  tabContainers.set(tabId, info);
 
   // 1. Network isolation first.
-  await applyFreshTabDnrRules(tab.id, buildDnrRulesForLocalContainerTab(entry.name, tab.id));
+  await applyFreshTabDnrRules(tabId, buildDnrRulesForLocalContainerTab(entry.name, tabId));
   // 2. Cookie and storage virtualization (debugger + init script). On failure this engages the
   //    fail-closed block rule, so no reload is needed.
-  const configured = await configureContainerDebuggerOnTab(tab.id, info);
-  // 3. The child may have started loading before steps 1-2 finished (window.open(url), target=_blank).
-  //    Reload it so the document is fetched with container cookies and runs the init script.
+  const configured = await configureContainerDebuggerOnTab(tabId, info);
+  // 3. The tab may have started loading before steps 1-2 finished (window.open(url), target=_blank).
   //    Known limit: the very first request can still leave in the few milliseconds before step 1.
-  if (configured) {
-    const current = await chrome.tabs.get(tab.id).catch(() => null);
-    const loadingUrl = current?.pendingUrl || current?.url || tab.pendingUrl || tab.url || '';
-    if (/^https?:/i.test(loadingUrl)) {
-      await chrome.tabs.reload(tab.id).catch(() => {});
-    }
-  }
+  const current = configured
+    ? await reloadIfLoadingWebPage(tabId)
+    : await chrome.tabs.get(tabId).catch(() => null);
 
   await persistVaultAndTabs();
-  await placeTabInContainerGroup(tab.id, tab.windowId, entry.name, info.color, info.badge);
+  await placeTabInContainerGroup(tabId, current?.windowId ?? windowId, entry.name, info.color, info.badge);
   await persistVaultAndTabs();
   broadcastPopupState();
+}
+
+// The real source tab is in another container than the group Chrome created the tab in (for example a
+// stale group mapping). The source wins: swap the tab's rules, init script and group, then reload.
+async function moveTabToSourceContainer(tabId, containerName) {
+  const info = tabContainers.get(tabId);
+  if (!info) {
+    await adoptTabIntoContainer(tabId, containerName);
+    return;
+  }
+  const entry = ensureContainerInLocalVault(containerName);
+  info.containerName = entry.name;
+  info.color = entry.color;
+  info.badge = entry.badge;
+  info.sessionStorage = undefined;
+  info.initScript = buildInitScriptForLocalContainer(entry.name);
+
+  await updateTabDnrSessionRules(tabId, buildDnrRulesForLocalContainerTab(entry.name, tabId));
+  let configured = true;
+  if (attachedTabs.has(tabId)) {
+    await refreshTabInitScript(tabId, info, info.initScript);
+  } else {
+    configured = await configureContainerDebuggerOnTab(tabId, info);
+  }
+  const current = configured
+    ? await reloadIfLoadingWebPage(tabId)
+    : await chrome.tabs.get(tabId).catch(() => null);
+
+  await persistVaultAndTabs();
+  await placeTabInContainerGroup(tabId, current?.windowId, entry.name, info.color, info.badge);
+  await persistVaultAndTabs();
+  broadcastPopupState();
+}
+
+chrome.tabs.onCreated.addListener(async tab => {
+  // Tabs created by createContainerTabLocal() have no source page and no container group, and are
+  // registered by their creator. Do NOT skip tabs while creatingTabCount > 0: a child tab opened by a
+  // container tab during that window would otherwise run with the default cookie jar.
+  if (initializingTabs.has(tab.id) || tabContainers.has(tab.id)) return;
+  await sessionRestorePromise;
+  if (initializingTabs.has(tab.id) || tabContainers.has(tab.id) || closedTabIds.has(tab.id)) return;
+
+  // Never tab.openerTabId (see above). A known source page decides; otherwise the group does.
+  const source = navTargetSources.get(tab.id);
+  let containerName = null;
+  if (source) {
+    containerName = tabContainers.get(source.sourceTabId)?.containerName || null;
+  } else if (tab.groupId > 0) {
+    containerName = groupContainers.get(tab.groupId) || null;
+  }
+  if (!containerName || removingContainers.has(containerName)) return;
+
+  await queueTabAssignment(tab.id, async () => {
+    if (tabContainers.has(tab.id) || closedTabIds.has(tab.id)) return;
+    await adoptTabIntoContainer(tab.id, containerName, { windowId: tab.windowId, groupId: tab.groupId });
+  });
 });
+
+if (chrome.webNavigation?.onCreatedNavigationTarget) {
+  chrome.webNavigation.onCreatedNavigationTarget.addListener(details => {
+    const tabId = Number(details?.tabId);
+    const sourceTabId = Number(details?.sourceTabId);
+    if (!Number.isInteger(tabId) || tabId <= 0 || !Number.isInteger(sourceTabId)) return;
+    rememberNavTargetSource(tabId, sourceTabId);
+
+    return queueTabAssignment(tabId, async () => {
+      await sessionRestorePromise;
+      if (initializingTabs.has(tabId) || closedTabIds.has(tabId)) return;
+      const sourceContainer = tabContainers.get(sourceTabId)?.containerName || null;
+      // A tab opened by a default tab stays in the default jar. Chrome never puts it in a container's
+      // group (it uses the source tab's group), so there is nothing to undo here.
+      if (!sourceContainer || removingContainers.has(sourceContainer)) return;
+      const current = tabContainers.get(tabId);
+      if (current?.containerName === sourceContainer) return;
+      if (current) {
+        await moveTabToSourceContainer(tabId, sourceContainer);
+      } else {
+        await adoptTabIntoContainer(tabId, sourceContainer);
+      }
+    });
+  });
+}
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (closedTabIds.has(tabId)) return;
@@ -2016,6 +2121,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener(async tabId => {
   markTabClosed(tabId);
+  navTargetSources.delete(tabId);
   initializingTabs.delete(tabId);
   attachedTabs.delete(tabId);
   attachingTabs.delete(tabId);
@@ -2375,7 +2481,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     connectHub();
     reconcileTabsAndGroupsWithChrome().then(() => {
       sendResponse({
-        bgVersion: '2.3.0',
+        bgVersion: '2.4.0',
         ...getHubLinkState(),
         containers: getContainerSummaries(),
         activeContainerTabsCount: tabContainers.size
